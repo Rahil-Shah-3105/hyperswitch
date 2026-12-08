@@ -43,8 +43,8 @@ use crate::{
         storage::{
             revenue_recovery as storage_revenue_recovery,
             revenue_recovery_redis_operation::{
-                LastTransactionDetails, LastTransactionUpdate, PaymentProcessorTokenDetails,
-                PaymentProcessorTokenStatus, RedisTokenManager,
+                CustomerPaymentRecord, LastTransactionDetails, LastTransactionUpdate,
+                PaymentProcessorTokenDetails, PaymentProcessorTokenStatus, RedisTokenManager,
             },
         },
         transformers::ForeignFrom,
@@ -1066,11 +1066,43 @@ impl RevenueRecoveryAttempt {
         )
         .await;
 
+        let customer_attempt_failure =
+            if response.0.attempt_status.is_terminal_status() && !is_merchant_initiated {
+                self.find_failure_before_customer_attempt(
+                    state,
+                    platform,
+                    profile,
+                    payment_intent,
+                    connector_details,
+                    response.0.created_at,
+                )
+                .await
+            } else {
+                None
+            };
+        let is_paid_in_full = response.0.attempt_status == common_enums::AttemptStatus::Charged;
+        let customer_payments = customer_attempt_failure
+            .filter(|_| is_paid_in_full)
+            .and_then(|failure| {
+                let customer_payments = CustomerPaymentRecord::for_customer_payment(
+                    response.0.created_at,
+                    failure.transaction_at,
+                );
+                if customer_payments.is_none() {
+                    logger::info!(
+                        "card customer payments not updated: the payment came within 24 hours of \
+                         the failure, or 720 hours or more after it"
+                    );
+                }
+                customer_payments
+            });
+
         let stored_in_redis = self
             .store_payment_processor_tokens_in_redis(
                 state,
                 &response.0,
                 gsm_record.as_ref(),
+                customer_payments,
                 is_merchant_initiated,
             )
             .await;
@@ -1107,21 +1139,6 @@ impl RevenueRecoveryAttempt {
             .await;
         }
 
-        let customer_attempt_failure =
-            if response.0.attempt_status.is_terminal_status() && !is_merchant_initiated {
-                self.find_failure_before_customer_attempt(
-                    state,
-                    platform,
-                    profile,
-                    payment_intent,
-                    connector_details,
-                    response.0.created_at,
-                )
-                .await
-            } else {
-                None
-            };
-        let is_paid_in_full = response.0.attempt_status == common_enums::AttemptStatus::Charged;
         if let Some(failure) = customer_attempt_failure {
             let cluster_key = retry_stats::events::get_cluster_key_for_card(
                 state,
@@ -1147,7 +1164,6 @@ impl RevenueRecoveryAttempt {
                 ),
             }
         }
-
         if let Err(error) = stored_in_redis {
             router_env::logger::error!(
                 "Failed to store payment processor tokens in Redis: {:?}",
@@ -1505,6 +1521,7 @@ impl RevenueRecoveryAttempt {
         state: &SessionState,
         recovery_attempt: &revenue_recovery::RecoveryPaymentAttempt,
         gsm_record: Option<&GatewayStatusMap>,
+        customer_payments: Option<CustomerPaymentRecord>,
         is_merchant_initiated: bool,
     ) -> CustomResult<(), errors::RevenueRecoveryError> {
         let revenue_recovery_attempt_data = &self.0;
@@ -1549,6 +1566,13 @@ impl RevenueRecoveryAttempt {
             ),
         );
 
+        if let Some(customer_payments) = &customer_payments {
+            logger::info!(
+                customer_payments = ?customer_payments.recent_payments,
+                "card customer payments: recording a customer payment"
+            );
+        }
+
         let attempt_id = recovery_attempt.attempt_id.clone();
         let token_unit = PaymentProcessorTokenStatus {
             error_code,
@@ -1583,6 +1607,7 @@ impl RevenueRecoveryAttempt {
             account_update_history: None, // No prior account update history exists for freshly ingested tokens
             decision_threshold: None,
             last_transaction_details: None,
+            customer_payments,
         };
 
         // Make the Redis call to store tokens
