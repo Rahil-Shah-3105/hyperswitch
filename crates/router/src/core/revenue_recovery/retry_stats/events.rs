@@ -100,6 +100,27 @@ impl RetryOutcomeEvent {
             success: self.success,
         })
     }
+
+    /// Build an event from a customer-initiated attempt with a card, under the error code of
+    /// `failure`, the card's stored last merchant-initiated failure: one attempt in
+    /// `customer_delta_hours` at the hours since it and in `customer_dow`, `customer_dom` and
+    /// `customer_hod` at the attempt's time (UTC), a success when it paid in full. `None` when it
+    /// is not 0..=719 hours after.
+    pub fn from_customer_attempt(
+        key: RetryStatsClusterKey,
+        failure: LastTransactionDetails,
+        attempted_at: PrimitiveDateTime,
+        paid_in_full: bool,
+    ) -> Option<Self> {
+        let attempted_at = attempted_at.min(common_utils::date_time::now());
+        StatsDelta::for_customer_attempt(failure.transaction_at, attempted_at, paid_in_full).map(
+            |delta| Self {
+                key,
+                delta,
+                success: paid_in_full,
+            },
+        )
+    }
 }
 
 /// The cluster key of a card, with its funding type and issuer read from its record in redis,

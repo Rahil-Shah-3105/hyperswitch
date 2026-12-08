@@ -2580,11 +2580,11 @@ pub fn compute_predicted_retry_time(
 /// `remaining_grace_days` and `remaining_budget` are resolved by the caller (from the invoice's
 /// grace window and retry allowance) and passed straight through to the model.
 ///
-/// Returns `None` on every "no opinion" case — no stats recorded for the cluster yet, a lookup
-/// failure (a corrupt stored key/document surfaces as one), or the model itself declining — so the
-/// caller always has the global fallback behind it. The returned instant is UTC
-/// (`OffsetDateTime`); the codebase stays in explicit UTC and only converts to a naive
-/// `PrimitiveDateTime` at the schedule boundary.
+/// Returns `None` on every "no opinion" case — no retry outcomes recorded for the cluster yet (no
+/// row, or a row holding only customer attempts), a lookup failure (a corrupt stored key/document
+/// surfaces as one), or the model itself declining — so the caller always has the global fallback
+/// behind it. The returned instant is UTC (`OffsetDateTime`); the codebase stays in explicit UTC
+/// and only converts to a naive `PrimitiveDateTime` at the schedule boundary.
 #[cfg(feature = "v2")]
 pub async fn compute_model_retry_time(
     state: &SessionState,
@@ -2594,9 +2594,10 @@ pub async fn compute_model_retry_time(
     remaining_budget: u32,
     variant: RetryModelVariant,
 ) -> Option<time::OffsetDateTime> {
-    // The store builds the cluster key and parses the stored document internally. A missing cluster
-    // and a failed lookup both decline, but they are different problems, so they are logged apart —
-    // a cluster with no history yet is the ordinary reason this path produces no time.
+    // The store builds the cluster key and parses the stored document internally. A cluster with no
+    // retry outcomes and a failed lookup both decline, but they are different problems, so they are
+    // logged apart — a cluster with no history yet is the ordinary reason this path produces no
+    // time. A row holding only customer attempts has no retry outcomes.
     let store = state.store.get_revenue_recovery_retry_stats_store();
     let cluster_record = store
         .find_revenue_recovery_retry_stats_by_cluster_key(cluster_key)
@@ -2612,7 +2613,8 @@ pub async fn compute_model_retry_time(
                 router_env::metric_attributes!(("cluster", error_code.to_string())),
             );
             None
-        });
+        })
+        .filter(|record| record.stats.has_retry_outcomes());
     let stats_record = match cluster_record {
         Some(record) => Ok(Some(record)),
         None => {
@@ -2622,13 +2624,13 @@ pub async fn compute_model_retry_time(
         }
     };
     let record = match stats_record {
-        Ok(Some(record)) => record,
-        Ok(None) => {
+        Ok(Some(record)) if record.stats.has_retry_outcomes() => record,
+        Ok(_) => {
             logger::info!(
                 ?error_code,
                 remaining_grace_days,
                 remaining_budget,
-                "retry model: no stats recorded for this cluster yet — declining"
+                "retry model: no retry outcomes recorded for this cluster yet — declining"
             );
             return None;
         }
