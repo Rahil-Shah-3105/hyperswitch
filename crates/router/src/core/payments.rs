@@ -12088,7 +12088,7 @@ where
         payment_data.get_currency(),
     );
 
-    let fallback_config = routing_helpers::get_merchant_default_config(
+    let mut fallback_config = routing_helpers::get_merchant_default_config(
         &*state.clone().store,
         business_profile.get_id().get_string_repr(),
         &transaction_type_from_payments_dsl(&transaction_data),
@@ -12098,6 +12098,15 @@ where
     .attach_printable("euclid: failed to fetch fallback config")?;
 
     let is_connector_trigger = matches!(call_connector_action, CallConnectorAction::Trigger);
+    let attempt = payment_data.get_payment_attempt();
+    let fresh_default_routing = matches!(&connector_choice, api::ConnectorChoice::Decide)
+        && is_connector_trigger
+        && payment_data.get_payment_intent().attempt_count == 1
+        && attempt.connector.is_none()
+        && attempt.merchant_connector_id.is_none()
+        && attempt.get_connector_payment_id().is_none()
+        && attempt.authentication_data.is_none()
+        && payment_data.get_creds_identifier().is_none();
     let mut wallet_session_override = false;
     let connector = match routing::make_dsl_input(&transaction_data).inspect_err(|err| {
         logger::error!(
@@ -12150,6 +12159,7 @@ where
                             fallback_config,
                             backend_input,
                             customer_preferred_connectors,
+                            false,
                         )
                         .await?
                         .0
@@ -12185,6 +12195,7 @@ where
                             fallback_config,
                             backend_input,
                             customer_preferred_connectors,
+                            fresh_default_routing,
                         )
                         .await?;
                         wallet_session_override = wallet_confirm && pre_routed;
@@ -12202,6 +12213,37 @@ where
             }
         }
         Err(_) => {
+            routing::restrict_to_allowed_connectors(
+                &mut fallback_config,
+                eligible_connectors.map(Vec::as_slice),
+            );
+            if fresh_default_routing
+                && should_call_connector(operation, payment_data, call_connector_action)
+                && payment_data.get_mandate_connector().is_none()
+                && payment_data
+                    .get_payment_attempt()
+                    .straight_through_algorithm
+                    .as_ref()
+                    .is_none_or(|value| {
+                        value
+                            .clone()
+                            .parse_value::<storage::PaymentRoutingInfo>("PaymentRoutingInfo")
+                            .is_ok_and(|info| {
+                                info.algorithm.is_none() && info.pre_routing_results.is_none()
+                            })
+                    })
+            {
+                routing::maintenance::filter_default_connectors(
+                    state,
+                    processor,
+                    business_profile,
+                    &mut fallback_config,
+                )
+                .await?;
+            }
+            if fallback_config.is_empty() {
+                return Err(errors::ApiErrorResponse::IncorrectPaymentMethodConfiguration.into());
+            }
             let fallback_routing_data =
                 core_routing::convert_fallback_to_connector_routing_data(state, &fallback_config)?;
 
@@ -12454,6 +12496,7 @@ pub async fn perform_routing_for_connector_selection<F, D>(
     fallback_config: Vec<api_models::routing::RoutableConnectorChoice>,
     backend_input: dsl_inputs::BackendInput,
     customer_preferred_connectors: Option<pii::SecretSerdeValue>,
+    fresh_default_routing: bool,
 ) -> RouterResult<(ConnectorCallType, bool)>
 where
     F: Send + Clone + 'static,
@@ -12511,6 +12554,7 @@ where
         backend_input,
         should_use_modular_pm_path,
         customer_preferred_connectors,
+        fresh_default_routing,
     )
     .await?;
 
@@ -12741,6 +12785,7 @@ pub async fn decide_connector<F, D>(
     backend_input: dsl_inputs::BackendInput,
     is_payment_method_modular_allowed: bool,
     customer_preferred_connectors: Option<pii::SecretSerdeValue>,
+    fresh_default_routing: bool,
 ) -> RouterResult<(ConnectorCallType, bool)>
 where
     F: Send + Clone + 'static,
@@ -12842,7 +12887,7 @@ where
     let txn_data = transaction_data.clone();
     let fallback = fallback_config.clone();
     let fallback_outcome = (
-        fallback.clone(),
+        routing::ConnectorList::profile_default(fallback.clone()),
         common_enums::RoutingApproach::DefaultFallback,
         true,
     );
@@ -12858,7 +12903,10 @@ where
             .ok()
             .map(|out| {
                 (
-                    out.connectors.connectors,
+                    routing::ConnectorList {
+                        connectors: out.connectors.connectors,
+                        source: routing::ConnectorListSource::Routed,
+                    },
                     stage.routing_approach(),
                     out.check_eligibility,
                 )
@@ -12908,7 +12956,7 @@ where
         .ok()
         .map(|out| {
             (
-                out.connectors,
+                out.selection,
                 out.routing_approach,
                 out.requires_eligibility,
             )
@@ -12916,17 +12964,17 @@ where
         outcome
     };
 
-    let (connectors, routing_approach, requires_eligibility) =
+    let (selection, routing_approach, requires_eligibility) =
         routing_outcome.unwrap_or(fallback_outcome);
 
-    let final_connectors = match active_mca_ids {
+    let mut final_selection = match active_mca_ids {
         Some(ids_result) if requires_eligibility => {
             let eligibility_result = match ids_result {
                 Ok(ids) => {
-                    routing::perform_eligibility_analysis_with_fallback(
+                    routing::select_eligible_connectors_with_fallback(
                         &state,
                         processor.get_key_store(),
-                        connectors.clone(),
+                        selection,
                         &txn,
                         eligible_connectors.cloned(),
                         business_profile,
@@ -12949,7 +12997,7 @@ where
                         fallback_connectors = ?fallback.as_ref().ok().map(|connectors| core_routing::format_connectors_for_logging(connectors)),
                         "euclid_routing: failed to fetch active merchant connector accounts; degrading to fallback config"
                     );
-                    fallback
+                    fallback.map(routing::ConnectorList::profile_default)
                 }
             };
             eligibility_result
@@ -12962,14 +13010,28 @@ where
                         "euclid: eligibility analysis failed, using fallback connectors"
                     );
                 })
-                .unwrap_or_else(|_| fallback_config.clone())
+                .unwrap_or_else(|_| {
+                    routing::ConnectorList::profile_default(fallback_config)
+                })
         }
-        _ => connectors,
+        _ => selection,
     };
 
-    core_routing::log_connectors("eligibility", &final_connectors);
+    if final_selection.should_apply_maintenance(fresh_default_routing, has_straight_through_routing)
+    {
+        routing::maintenance::filter_default_connectors(
+            &state,
+            processor,
+            business_profile,
+            &mut final_selection.connectors,
+        )
+        .await?;
+    }
 
-    let connector_data = final_connectors
+    core_routing::log_connectors("eligibility", &final_selection.connectors);
+
+    let connector_data = final_selection
+        .connectors
         .into_iter()
         .map(|conn| {
             api::ConnectorData::get_connector_by_name(
@@ -14007,7 +14069,7 @@ pub async fn route_connector_v2_for_payments(
 
 #[cfg(feature = "v1")]
 #[allow(clippy::too_many_arguments)]
-pub async fn static_dynamic_routing_v1_for_payments(
+async fn static_dynamic_routing_v1_for_payments(
     state: &SessionState,
     key_store: &domain::MerchantKeyStore,
     dimensions: &DimensionsWithProcessorAndProviderMerchantIdAndProfileId,
@@ -14018,7 +14080,7 @@ pub async fn static_dynamic_routing_v1_for_payments(
     preferred_connector: Option<String>,
     active_mca_ids: Option<&HashSet<id_type::MerchantConnectorAccountId>>,
 ) -> RouterResult<routing::RoutingConnectorOutcomeWithApproachAndEligibility> {
-    let (static_connectors, static_approach) = routing::perform_static_routing_locally(
+    let (static_selection, static_approach) = routing::perform_static_routing_locally(
         state,
         business_profile,
         &payment_dsl_input,
@@ -14027,7 +14089,7 @@ pub async fn static_dynamic_routing_v1_for_payments(
     )
     .await?;
 
-    let (connectors, routing_approach) = if let Some(active_mca_ids) = active_mca_ids {
+    let (selection, routing_approach) = if let Some(active_mca_ids) = active_mca_ids {
         routing::perform_hybrid_routing_if_enabled(
             state,
             key_store,
@@ -14036,18 +14098,18 @@ pub async fn static_dynamic_routing_v1_for_payments(
             &payment_dsl_input,
             &backend_input,
             &fallback_config,
-            &static_connectors,
+            static_selection,
             static_approach,
             preferred_connector,
             active_mca_ids,
         )
         .await
     } else {
-        (static_connectors, static_approach)
+        (static_selection, static_approach)
     };
 
     Ok(routing::RoutingConnectorOutcomeWithApproachAndEligibility {
-        connectors,
+        selection,
         routing_approach,
         requires_eligibility: true,
     })
