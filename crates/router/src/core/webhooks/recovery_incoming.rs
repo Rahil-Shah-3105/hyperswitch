@@ -1043,6 +1043,13 @@ impl RevenueRecoveryAttempt {
             .is_none_or(|card| self.0.processor_payment_method_token.as_ref() == Some(card));
         let response = (recovery_attempt, updated_recovery_intent);
 
+        let card_last_failure = RedisTokenManager::get_last_failure(
+            state,
+            &self.0.connector_customer_id,
+            self.0.processor_payment_method_token.as_deref(),
+        )
+        .await;
+
         let stored_in_redis = self
             .store_payment_processor_tokens_in_redis(
                 state,
@@ -1072,6 +1079,7 @@ impl RevenueRecoveryAttempt {
             retry_stats::RetryOutcomeEvent::from_retry_outcome(
                 response.0.created_at,
                 cluster_key,
+                card_last_failure,
                 matches!(
                     response.0.attempt_status,
                     common_enums::AttemptStatus::Charged

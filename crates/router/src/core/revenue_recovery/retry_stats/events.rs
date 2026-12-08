@@ -19,7 +19,7 @@ use crate::{
         },
     },
     routes::SessionState,
-    types::storage::revenue_recovery_redis_operation::RedisTokenManager,
+    types::storage::revenue_recovery_redis_operation::{LastTransactionDetails, RedisTokenManager},
 };
 
 pub struct RetryOutcomeEvent {
@@ -30,17 +30,18 @@ pub struct RetryOutcomeEvent {
 
 impl RetryOutcomeEvent {
     /// Build an event from the retry's freshly resolved attempt, its invoice's billing country and
-    /// customer at the billing connector, and the previous attempt's standardised error code,
-    /// resolved once at ingestion time (see [`resolve_standardised_error_code`]) and carried on the
-    /// workflow tracking data, so the recorder never re-reads the previous attempt from the
-    /// payments store. A `None` code maps to the `Unknown` error-code dimension. The card is the
-    /// one the retry was made with.
+    /// customer at the billing connector, the previous attempt's standardised error code, resolved
+    /// once at ingestion time (see [`resolve_standardised_error_code`]) and carried on the workflow
+    /// tracking data, and its card's last failure before it, read off the card record before this
+    /// retry's result is written to it. A `None` code maps to the `Unknown` error-code dimension.
+    /// The card is the one the retry was made with.
     pub async fn from_attempt(
         state: &SessionState,
         payment_attempt: &PaymentAttempt,
         billing_country: Option<CountryAlpha2>,
         connector_customer_id: Option<&str>,
         standardised_error_code: Option<StandardisedCode>,
+        card_last_failure: Option<LastTransactionDetails>,
         success: bool,
     ) -> Self {
         let payment_processor_token =
@@ -53,23 +54,39 @@ impl RetryOutcomeEvent {
             payment_processor_token.as_deref(),
         )
         .await;
-        Self::from_retry_outcome(payment_attempt.created_at, key, success)
+        Self::from_retry_outcome(payment_attempt.created_at, key, card_last_failure, success)
     }
 
-    /// Build an event from when a transaction ran, the cluster key of the card it was made with
-    /// and whether it succeeded.
+    /// Build an event from when a transaction ran, the cluster key of the card it was made with,
+    /// the card's last failure before it and whether it succeeded. That failure's time sets
+    /// `delta_hours`; without one (the card's last merchant transaction was charged, none was
+    /// recorded, or the stored failure is later than the transaction) nothing is added to
+    /// `delta_hours`. A time later than now is taken as now, as the card's failure time is.
     pub fn from_retry_outcome(
         created_at: PrimitiveDateTime,
         key: RetryStatsClusterKey,
+        card_last_failure: Option<LastTransactionDetails>,
         success: bool,
     ) -> Self {
-        Self::build(key, created_at, success)
+        let created_at = created_at.min(common_utils::date_time::now());
+        let previous_failure_at = card_last_failure
+            .map(|failure| failure.transaction_at)
+            .filter(|failed_at| *failed_at <= created_at);
+        Self::build(key, created_at, previous_failure_at, success)
     }
 
-    fn build(key: RetryStatsClusterKey, created_at: PrimitiveDateTime, success: bool) -> Self {
+    fn build(
+        key: RetryStatsClusterKey,
+        created_at: PrimitiveDateTime,
+        previous_failure_at: Option<PrimitiveDateTime>,
+        success: bool,
+    ) -> Self {
         Self {
             key,
-            delta: StatsDelta::for_event(EventSlots::from_utc(created_at), success),
+            delta: StatsDelta::for_event(
+                EventSlots::from_utc(created_at, previous_failure_at),
+                success,
+            ),
             success,
         }
     }
