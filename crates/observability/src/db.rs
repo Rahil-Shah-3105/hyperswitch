@@ -14,6 +14,7 @@
 //! applies here: there is one database, no tenants, no replica, no Redis-backed storage scheme and
 //! no encrypted columns.
 
+pub mod alert_action;
 pub mod alert_occurrence;
 pub mod alert_rules;
 pub mod alerts_info;
@@ -42,6 +43,7 @@ use crate::{errors::ConfigurationError, settings::Database};
 pub trait StorageInterface:
     Send
     + Sync
+    + alert_action::AlertActionInterface
     + alert_occurrence::AlertOccurrenceInterface
     + alert_rules::AlertRulesInterface
     + alerts_info::AlertsInfoInterface

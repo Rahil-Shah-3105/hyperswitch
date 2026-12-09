@@ -16,7 +16,9 @@ use observability::{
         rule_toggles::RuleTogglesInterface, thresholds::ThresholdsInterface, StorageInterface,
     },
     domain::notifier::Registry,
-    domain_models::{alerts_info, blacklist, dictionary, metadata, rule_toggles, thresholds},
+    domain_models::{
+        alert_action, alerts_info, blacklist, dictionary, metadata, rule_toggles, thresholds,
+    },
     routes::Alerts,
     settings::Database,
     state::AppState,
@@ -219,6 +221,37 @@ macro_rules! impl_unused_interfaces {
                 &self,
                 _new: thresholds::ThresholdOverrideNew,
             ) -> StorageResult<thresholds::ThresholdOverride> {
+                Err(report!(DatabaseError::Others))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl observability::db::alert_action::AlertActionInterface for $store {
+            async fn insert_alert_action(
+                &self,
+                _action: alert_action::AlertAction,
+            ) -> StorageResult<alert_action::AlertAction> {
+                Err(report!(DatabaseError::Others))
+            }
+
+            async fn find_alert_action_by_id(
+                &self,
+                _id: String,
+            ) -> StorageResult<alert_action::AlertAction> {
+                Err(report!(DatabaseError::Others))
+            }
+
+            async fn update_alert_action_priorities(
+                &self,
+                _priorities: Vec<(String, i32)>,
+            ) -> StorageResult<()> {
+                Err(report!(DatabaseError::Others))
+            }
+
+            async fn list_alert_actions(
+                &self,
+                _params: alert_action::AlertActionListParams,
+            ) -> StorageResult<Vec<alert_action::AlertAction>> {
                 Err(report!(DatabaseError::Others))
             }
         }

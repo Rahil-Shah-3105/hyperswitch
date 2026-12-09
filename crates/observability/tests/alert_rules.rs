@@ -1201,3 +1201,34 @@ impl observability::db::alert_occurrence::AlertOccurrenceInterface for MemorySto
         Err(report!(DatabaseError::Others))
     }
 }
+
+#[async_trait::async_trait]
+impl observability::db::alert_action::AlertActionInterface for MemoryStore {
+    async fn insert_alert_action(
+        &self,
+        _action: observability::domain_models::alert_action::AlertAction,
+    ) -> StorageResult<observability::domain_models::alert_action::AlertAction> {
+        Err(report!(DatabaseError::Others))
+    }
+
+    async fn find_alert_action_by_id(
+        &self,
+        _id: String,
+    ) -> StorageResult<observability::domain_models::alert_action::AlertAction> {
+        Err(report!(DatabaseError::Others))
+    }
+
+    async fn update_alert_action_priorities(
+        &self,
+        _priorities: Vec<(String, i32)>,
+    ) -> StorageResult<()> {
+        Err(report!(DatabaseError::Others))
+    }
+
+    async fn list_alert_actions(
+        &self,
+        _params: observability::domain_models::alert_action::AlertActionListParams,
+    ) -> StorageResult<Vec<observability::domain_models::alert_action::AlertAction>> {
+        Err(report!(DatabaseError::Others))
+    }
+}
