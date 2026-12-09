@@ -723,6 +723,15 @@ impl observability::db::alert_occurrence::AlertOccurrenceInterface for MemorySto
     ) -> StorageResult<observability::domain_models::alert_occurrence::AlertOccurrencePage> {
         Err(report!(DatabaseError::Others))
     }
+
+    async fn find_previous_alert_occurrence_id_by_rule_id_labels_optional(
+        &self,
+        _rule_id: String,
+        _occurrence_id: String,
+        _labels: Vec<(String, String)>,
+    ) -> StorageResult<Option<String>> {
+        Ok(None)
+    }
 }
 
 #[async_trait::async_trait]
@@ -750,5 +759,14 @@ impl observability::db::alert_occurrence::AlertOccurrenceInterface for FailingSt
         _limit: u16,
     ) -> StorageResult<observability::domain_models::alert_occurrence::AlertOccurrencePage> {
         Err(report!(DatabaseError::Others))
+    }
+
+    async fn find_previous_alert_occurrence_id_by_rule_id_labels_optional(
+        &self,
+        _rule_id: String,
+        _occurrence_id: String,
+        _labels: Vec<(String, String)>,
+    ) -> StorageResult<Option<String>> {
+        Ok(None)
     }
 }

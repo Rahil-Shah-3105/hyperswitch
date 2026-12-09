@@ -7,7 +7,9 @@ use external_services::metrics_provider::{MetricPoint, MetricRange};
 use serde::Deserialize;
 use time::{PrimitiveDateTime, UtcOffset};
 
-use crate::domain::notifier::chat::AlertSeverity;
+use crate::{
+    domain::notifier::chat::AlertSeverity, domain_models::alert_occurrence::AlertOccurrence,
+};
 
 const MAX_LABELS: usize = 40;
 const MAX_LABEL_KEY_CHARS: usize = 64;
@@ -54,13 +56,20 @@ impl From<Severity> for AlertEvaluationLevel {
     }
 }
 
+#[derive(Clone)]
 pub struct Notification {
     pub heading: String,
-    pub destination: String,
     pub title: String,
     pub severity: AlertSeverity,
     pub region: String,
     pub message: String,
+}
+
+pub struct AlertOccurrenceDetails {
+    pub level: AlertEvaluationLevel,
+    pub occurrence: AlertOccurrence,
+    pub labels: BTreeMap<String, String>,
+    pub notification: Notification,
 }
 
 pub struct Breach {

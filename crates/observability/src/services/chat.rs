@@ -19,7 +19,6 @@ pub(crate) enum ChatBody<'a> {
     },
     RuleError {
         error: &'a str,
-        destination: &'a str,
     },
 }
 
@@ -69,7 +68,6 @@ fn cloudwatch_notification(
                 .join("\n");
             Notification {
                 heading: "ALARM".to_owned(),
-                destination: threshold.destination.clone(),
                 title: rule.name.clone(),
                 severity: alert_severity(evaluation.level),
                 region: query.region.clone(),
@@ -101,9 +99,8 @@ fn cloudwatch_notification(
                 ),
             }
         }
-        ChatBody::RuleError { error, destination } => Notification {
+        ChatBody::RuleError { error } => Notification {
             heading: "RULE ERROR".to_owned(),
-            destination: destination.to_owned(),
             title: format!("RULE ERROR · {}", rule.name),
             severity: AlertSeverity::Sev3,
             region: query.region.clone(),
@@ -159,7 +156,6 @@ fn loki_notification(
                 .collect::<String>();
             Notification {
                 heading: "ALARM".to_owned(),
-                destination: threshold.destination.clone(),
                 title: instance_name(&rule.name, &evaluation.labels),
                 severity: alert_severity(evaluation.level),
                 region: query.region.clone(),
@@ -185,9 +181,8 @@ fn loki_notification(
                 ),
             }
         }
-        ChatBody::RuleError { error, destination } => Notification {
+        ChatBody::RuleError { error } => Notification {
             heading: "RULE ERROR".to_owned(),
-            destination: destination.to_owned(),
             title: format!("RULE ERROR · {}", rule.name),
             severity: AlertSeverity::Sev3,
             region: query.region.clone(),
@@ -367,7 +362,6 @@ mod tests {
             assert_eq!(message.matches("SELECTED / BREACHING").count(), 1);
             assert_eq!(message.matches("CONTEXT / NOT EVALUATED").count(), 4);
             assert!(message.contains("Evaluation: `1 of 1 datapoints`\n"));
-            assert_eq!(notification.destination, "test-only");
         }
     }
 
@@ -429,7 +423,6 @@ mod tests {
             },
         );
         assert_eq!(alarm.heading, "ALARM");
-        assert_eq!(alarm.destination, "oncall");
         assert_eq!(
             alarm.title,
             "Router errors (extra_status_code=500, flow=PaymentsConfirm)"
@@ -491,7 +484,6 @@ mod tests {
             datetime!(2026-03-18 10:07:12),
             ChatBody::RuleError {
                 error: "data source request failed",
-                destination: "oncall",
             },
         );
         assert_eq!(error.heading, "RULE ERROR");

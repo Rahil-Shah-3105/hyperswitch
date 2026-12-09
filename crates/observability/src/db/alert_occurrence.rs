@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
 use diesel_models::{
-    observability::{alert_label::AlertLabelNew, alert_occurrence as storage},
+    observability::{
+        alert_label::{AlertLabel, AlertLabelNew},
+        alert_occurrence as storage,
+    },
     StorageResult,
 };
 
@@ -26,6 +29,13 @@ pub trait AlertOccurrenceInterface {
         direction: domain::CursorDirection,
         limit: u16,
     ) -> StorageResult<domain::AlertOccurrencePage>;
+
+    async fn find_previous_alert_occurrence_id_by_rule_id_labels_optional(
+        &self,
+        rule_id: String,
+        occurrence_id: String,
+        labels: Vec<(String, String)>,
+    ) -> StorageResult<Option<String>>;
 }
 
 #[async_trait::async_trait]
@@ -77,5 +87,20 @@ impl AlertOccurrenceInterface for Store {
         storage::AlertOccurrence::list(&self.connection().await?, rule_id, cursor, direction, limit)
             .await
             .map(domain::AlertOccurrencePage::from)
+    }
+
+    async fn find_previous_alert_occurrence_id_by_rule_id_labels_optional(
+        &self,
+        rule_id: String,
+        occurrence_id: String,
+        labels: Vec<(String, String)>,
+    ) -> StorageResult<Option<String>> {
+        AlertLabel::find_optional_previous_occurrence_id_by_rule_id_labels(
+            &self.connection().await?,
+            rule_id,
+            occurrence_id,
+            labels,
+        )
+        .await
     }
 }
