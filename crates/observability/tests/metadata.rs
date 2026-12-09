@@ -254,6 +254,21 @@ macro_rules! impl_unused_interfaces {
             ) -> StorageResult<Vec<alert_action::AlertAction>> {
                 Err(report!(DatabaseError::Others))
             }
+
+            async fn insert_alert_action_data(
+                &self,
+                _data: alert_action::AlertActionData,
+            ) -> StorageResult<alert_action::AlertActionData> {
+                Err(report!(DatabaseError::Others))
+            }
+
+            async fn find_alert_action_data_by_occurrence_id_action_id_optional(
+                &self,
+                _occurrence_id: String,
+                _action_id: String,
+            ) -> StorageResult<Option<alert_action::AlertActionData>> {
+                Err(report!(DatabaseError::Others))
+            }
         }
     };
 }
