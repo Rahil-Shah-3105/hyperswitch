@@ -9,37 +9,31 @@ use crate::{
             AlertOccurrence, AlertOccurrenceCursor, AlertOccurrenceNew, AlertOccurrencePage,
             CursorDirection,
         },
-        schema::{
-            alert_label,
-            alert_occurrence::{self, dsl},
-        },
+        schema::{alert_label, alert_occurrence::dsl},
     },
     query::generics::{self, db_metrics::DatabaseOperation},
     DatabaseConnectionWithContext, StorageResult,
 };
 
 impl AlertOccurrenceNew {
-    pub async fn insert_with_labels(
+    pub async fn insert(
         self,
-        labels: Vec<AlertLabelNew>,
         conn: &DatabaseConnectionWithContext<'_>,
     ) -> StorageResult<AlertOccurrence> {
-        conn.transaction_async(move |conn| async move {
-            let occurrence = conn
-                .track_get_result::<alert_occurrence::table, _, _>(
-                    DatabaseOperation::Insert,
-                    diesel::insert_into(dsl::alert_occurrence)
-                        .values(self)
-                        .returning(AlertOccurrence::as_returning()),
-                )
-                .await?;
-            conn.track_execute::<alert_label::table, _>(
-                DatabaseOperation::Insert,
-                diesel::insert_into(alert_label::table).values(labels),
-            )
-            .await?;
-            Ok::<AlertOccurrence, diesel::result::Error>(occurrence)
-        })
+        generics::generic_insert(conn, self).await
+    }
+}
+
+impl AlertLabelNew {
+    /// Inserts all the labels of one fire in a single statement.
+    pub async fn insert_batch(
+        labels: Vec<Self>,
+        conn: &DatabaseConnectionWithContext<'_>,
+    ) -> StorageResult<usize> {
+        conn.track_execute::<alert_label::table, _>(
+            DatabaseOperation::Insert,
+            diesel::insert_into(alert_label::table).values(labels),
+        )
         .await
         .map_err(|error| report!(error).change_context(DatabaseError::Others))
     }
@@ -90,10 +84,7 @@ impl AlertOccurrence {
 
         let query = query.limit(i64::from(limit) + 1).select(Self::as_select());
         let mut occurrences = conn
-            .track_load::<<Self as HasTable>::Table, _, _>(
-                generics::db_metrics::DatabaseOperation::Filter,
-                query,
-            )
+            .track_load::<<Self as HasTable>::Table, _, _>(DatabaseOperation::Filter, query)
             .await
             .map_err(|error| report!(error).change_context(DatabaseError::Others))?;
 

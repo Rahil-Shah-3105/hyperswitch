@@ -5,10 +5,12 @@ use diesel_models::{
     StorageResult,
 };
 
-use crate::{db::Store, domain_models::alert_occurrence as domain};
+use crate::{db::Store, domain_models::alert_occurrence as domain, logger};
 
 #[async_trait::async_trait]
 pub trait AlertOccurrenceInterface {
+    /// Saves the fire, then its labels. If only the labels fail, the failure is logged and the
+    /// saved fire is still returned, so a fire is never lost because of its labels.
     async fn insert_alert_occurrence(
         &self,
         occurrence: domain::AlertOccurrence,
@@ -43,10 +45,20 @@ impl AlertOccurrenceInterface for Store {
                 created_at: occurrence.created_at,
             })
             .collect();
-        storage::AlertOccurrenceNew::from(occurrence)
-            .insert_with_labels(label_rows, &self.connection().await?)
-            .await
-            .map(domain::AlertOccurrence::from)
+        let conn = self.connection().await?;
+        let row = storage::AlertOccurrenceNew::from(occurrence)
+            .insert(&conn)
+            .await?;
+        if let Err(error) = AlertLabelNew::insert_batch(label_rows, &conn).await {
+            logger::error!(
+                tag = "evaluator_label_record_failed",
+                occurrence_id = %row.id,
+                rule_id = %row.rule_id,
+                error = ?error,
+                "Failed to record alert labels; the occurrence is kept without them"
+            );
+        }
+        Ok(domain::AlertOccurrence::from(row))
     }
 
     async fn find_alert_occurrence(&self, id: String) -> StorageResult<domain::AlertOccurrence> {
