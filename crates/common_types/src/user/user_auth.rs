@@ -1,5 +1,6 @@
 //! Types related to user authentication configs
 
+use common_enums::{AuthType, SsoAuthType};
 use common_utils::errors::ValidationError;
 #[cfg(feature = "diesel")]
 use diesel::{sql_types::Text, AsExpression, FromSqlRow};
@@ -30,18 +31,6 @@ pub enum AuthMethod {
     V1(AuthMethodV1),
 }
 
-/// Type of an authentication method
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthType {
-    /// Magic link authentication
-    MagicLink,
-    /// Okta SSO authentication
-    Okta,
-    /// Google SSO authentication
-    Google,
-}
-
 /// Version 1 of the authentication method
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,6 +41,8 @@ pub enum AuthMethodV1 {
     Okta(SsoConfig),
     /// Google SSO authentication
     Google(SsoConfig),
+    /// Microsoft Entra ID SSO authentication
+    MicrosoftEntraId(SsoConfig),
 }
 
 /// Versioned SSO config
@@ -86,7 +77,7 @@ pub enum MagicLinkConfig {
 }
 
 /// Version 1 of the magic link config
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct MagicLinkConfigV1 {
     /// The restrictions applied to this authentication method
     pub restrictions: Vec<Restriction>,
@@ -106,9 +97,9 @@ pub enum Restriction {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EmailRestriction {
-    /// The email must contain the given value
+    /// The domain of the email must be the given value
     Contains(String),
-    /// The email must not contain the given value
+    /// The domain of the email must not be the given value
     NotContains(String),
 }
 
@@ -125,8 +116,42 @@ impl AuthMethod {
     pub fn auth_type(&self) -> AuthType {
         match self {
             Self::V1(AuthMethodV1::MagicLink(_)) => AuthType::MagicLink,
-            Self::V1(AuthMethodV1::Okta(_)) => AuthType::Okta,
-            Self::V1(AuthMethodV1::Google(_)) => AuthType::Google,
+            Self::V1(AuthMethodV1::Okta(_)) => AuthType::Sso(SsoAuthType::Okta),
+            Self::V1(AuthMethodV1::Google(_)) => AuthType::Sso(SsoAuthType::Google),
+            Self::V1(AuthMethodV1::MicrosoftEntraId(_)) => {
+                AuthType::Sso(SsoAuthType::MicrosoftEntraId)
+            }
+        }
+    }
+}
+
+impl Restriction {
+    /// Whether this restriction blocks a user with the given email domain and role ids
+    pub fn is_restricted(&self, email_domain: &str, role_ids: &[String]) -> bool {
+        match self {
+            Self::Email(restriction) => restriction.is_restricted(email_domain),
+            Self::Role(restriction) => restriction.is_restricted(role_ids),
+        }
+    }
+}
+
+impl EmailRestriction {
+    /// Whether this restriction blocks the given email domain
+    pub fn is_restricted(&self, email_domain: &str) -> bool {
+        let is_domain =
+            |value: &str| email_domain.eq_ignore_ascii_case(value.trim_start_matches('@'));
+        match self {
+            Self::Contains(value) => !is_domain(value),
+            Self::NotContains(value) => is_domain(value),
+        }
+    }
+}
+
+impl RoleRestriction {
+    /// Whether this restriction blocks a user with the given role ids
+    pub fn is_restricted(&self, role_ids: &[String]) -> bool {
+        match self {
+            Self::NotHasRole(role_id) => role_ids.contains(role_id),
         }
     }
 }
