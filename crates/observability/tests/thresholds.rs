@@ -1000,6 +1000,7 @@ impl observability::db::alert_occurrence::AlertOccurrenceInterface for MemorySto
     async fn insert_alert_occurrence(
         &self,
         occurrence: observability::domain_models::alert_occurrence::AlertOccurrence,
+        _labels: std::collections::BTreeMap<String, String>,
     ) -> StorageResult<observability::domain_models::alert_occurrence::AlertOccurrence> {
         Ok(occurrence)
     }
@@ -1027,6 +1028,7 @@ impl observability::db::alert_occurrence::AlertOccurrenceInterface for FailingSt
     async fn insert_alert_occurrence(
         &self,
         _occurrence: observability::domain_models::alert_occurrence::AlertOccurrence,
+        _labels: std::collections::BTreeMap<String, String>,
     ) -> StorageResult<observability::domain_models::alert_occurrence::AlertOccurrence> {
         Err(report!(DatabaseError::Others))
     }
