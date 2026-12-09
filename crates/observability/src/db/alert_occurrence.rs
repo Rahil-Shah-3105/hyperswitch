@@ -1,5 +1,7 @@
 //! Storage operations for recorded alert fires.
 
+use std::collections::BTreeMap;
+
 use diesel_models::{
     observability::{alert_label::AlertLabelNew, alert_occurrence as storage},
     StorageResult,
@@ -12,6 +14,7 @@ pub trait AlertOccurrenceInterface {
     async fn insert_alert_occurrence(
         &self,
         occurrence: domain::AlertOccurrence,
+        labels: BTreeMap<String, String>,
     ) -> StorageResult<domain::AlertOccurrence>;
 
     async fn find_alert_occurrence(&self, id: String) -> StorageResult<domain::AlertOccurrence>;
@@ -30,26 +33,22 @@ impl AlertOccurrenceInterface for Store {
     async fn insert_alert_occurrence(
         &self,
         occurrence: domain::AlertOccurrence,
+        labels: BTreeMap<String, String>,
     ) -> StorageResult<domain::AlertOccurrence> {
-        let labels = occurrence.labels.clone();
-        let label_rows = occurrence
-            .labels
-            .iter()
+        let label_rows = labels
+            .into_iter()
             .map(|(key, value)| AlertLabelNew {
                 occurrence_id: occurrence.id.clone(),
                 rule_id: occurrence.rule_id.clone(),
-                key: key.clone(),
-                value: value.clone(),
+                key,
+                value,
                 created_at: occurrence.created_at,
             })
             .collect();
         storage::AlertOccurrenceNew::from(occurrence)
             .insert_with_labels(label_rows, &self.connection().await?)
             .await
-            .map(|row| domain::AlertOccurrence {
-                labels,
-                ..domain::AlertOccurrence::from(row)
-            })
+            .map(domain::AlertOccurrence::from)
     }
 
     async fn find_alert_occurrence(&self, id: String) -> StorageResult<domain::AlertOccurrence> {
