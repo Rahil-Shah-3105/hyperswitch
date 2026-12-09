@@ -4,6 +4,7 @@
 //! owns, with its own migration lineage under `crates/observability/migrations` and its own diesel
 //! configuration in `diesel_observability.toml`.
 
+pub mod alert_label;
 pub mod alert_manager;
 pub mod alert_occurrence;
 pub mod query;

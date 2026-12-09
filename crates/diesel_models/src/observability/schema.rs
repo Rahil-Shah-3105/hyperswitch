@@ -31,6 +31,20 @@ diesel::table! {
 }
 
 diesel::table! {
+    alert_label (occurrence_id, key) {
+        #[max_length = 64]
+        occurrence_id -> Varchar,
+        #[max_length = 64]
+        rule_id -> Varchar,
+        #[max_length = 64]
+        key -> Varchar,
+        #[max_length = 255]
+        value -> Varchar,
+        created_at -> Timestamp,
+    }
+}
+
+diesel::table! {
     alert_lifecycle_events (alert_key) {
         #[max_length = 32]
         alert_key -> Varchar,
@@ -402,6 +416,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     alert_blacklist,
     alert_blacklist_write_lock,
     alert_dictionary,
+    alert_label,
     alert_lifecycle_events,
     alert_metadata,
     alert_occurrence,

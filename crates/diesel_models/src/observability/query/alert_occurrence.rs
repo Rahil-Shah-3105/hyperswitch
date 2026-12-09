@@ -4,13 +4,14 @@ use error_stack::report;
 use crate::{
     errors::DatabaseError,
     observability::{
+        alert_label::AlertLabelNew,
         alert_occurrence::{
             AlertOccurrence, AlertOccurrenceCursor, AlertOccurrenceNew, AlertOccurrencePage,
             CursorDirection,
         },
-        schema::alert_occurrence::dsl,
+        schema::{alert_label, alert_occurrence::dsl},
     },
-    query::generics,
+    query::generics::{self, db_metrics::DatabaseOperation},
     DatabaseConnectionWithContext, StorageResult,
 };
 
@@ -20,6 +21,21 @@ impl AlertOccurrenceNew {
         conn: &DatabaseConnectionWithContext<'_>,
     ) -> StorageResult<AlertOccurrence> {
         generics::generic_insert(conn, self).await
+    }
+}
+
+impl AlertLabelNew {
+    /// Inserts all the labels of one fire in a single statement.
+    pub async fn insert_batch(
+        labels: Vec<Self>,
+        conn: &DatabaseConnectionWithContext<'_>,
+    ) -> StorageResult<usize> {
+        conn.track_execute::<alert_label::table, _>(
+            DatabaseOperation::Insert,
+            diesel::insert_into(alert_label::table).values(labels),
+        )
+        .await
+        .map_err(|error| report!(error).change_context(DatabaseError::Others))
     }
 }
 
@@ -68,10 +84,7 @@ impl AlertOccurrence {
 
         let query = query.limit(i64::from(limit) + 1).select(Self::as_select());
         let mut occurrences = conn
-            .track_load::<<Self as HasTable>::Table, _, _>(
-                generics::db_metrics::DatabaseOperation::Filter,
-                query,
-            )
+            .track_load::<<Self as HasTable>::Table, _, _>(DatabaseOperation::Filter, query)
             .await
             .map_err(|error| report!(error).change_context(DatabaseError::Others))?;
 

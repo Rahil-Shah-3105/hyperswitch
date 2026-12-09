@@ -27,8 +27,8 @@ use crate::{
         alert_occurrence::{AlertOccurrence, AlertOccurrenceData, AlertOccurrenceDataV1},
         alert_rules::next_run_after,
         evaluator::{
-            AlertEvaluationLevel, Breach, Delivery, Evaluation, EvaluatorError, EvaluatorResult,
-            Notification, RuleDefinition, RuleRun,
+            alert_labels, AlertEvaluationLevel, Breach, Delivery, Evaluation, EvaluatorError,
+            EvaluatorResult, Notification, RuleDefinition, RuleRun,
         },
     },
     errors::{ObservabilityApiResult, ObservabilityError},
@@ -268,6 +268,16 @@ fn rule_run(
             current: point.value,
             threshold: threshold.threshold,
             description: threshold.description.clone(),
+            labels: alert_labels(
+                &rule.id,
+                match &rule.config.query {
+                    AlertQuery::GrafanaCloudwatch(query) => &query.dimensions,
+                    AlertQuery::GrafanaLoki(query) => &query.context,
+                },
+                &evaluation.labels,
+                evaluation.level,
+                now,
+            )?,
         }),
         _ => None,
     };
@@ -342,7 +352,7 @@ fn build_alert_occurrences(
     rule: &RuleDefinition,
     runs: &[RuleRun],
     now: PrimitiveDateTime,
-) -> Vec<AlertOccurrence> {
+) -> Vec<(AlertOccurrence, BTreeMap<String, String>)> {
     runs.iter()
         .filter_map(|run| match run {
             RuleRun::Evaluated {
@@ -350,22 +360,25 @@ fn build_alert_occurrences(
                 labels: _,
                 breach: Some(breach),
                 notification: _,
-            } => Some(AlertOccurrence {
-                id: generate_time_ordered_id("occ"),
-                rule_id: rule.id.clone(),
-                occurrence_data: AlertOccurrenceData::V1(AlertOccurrenceDataV1 {
-                    current: breach.current,
-                    threshold: breach.threshold,
-                    expected: None,
-                    volume: None,
-                    annotations: BTreeMap::from([(
-                        "description".to_owned(),
-                        breach.description.clone(),
-                    )]),
-                }),
-                created_at: now,
-                last_modified_at: now,
-            }),
+            } => Some((
+                AlertOccurrence {
+                    id: generate_time_ordered_id("occ"),
+                    rule_id: rule.id.clone(),
+                    occurrence_data: AlertOccurrenceData::V1(AlertOccurrenceDataV1 {
+                        current: breach.current,
+                        threshold: breach.threshold,
+                        expected: None,
+                        volume: None,
+                        annotations: BTreeMap::from([(
+                            "description".to_owned(),
+                            breach.description.clone(),
+                        )]),
+                    }),
+                    created_at: now,
+                    last_modified_at: now,
+                },
+                breach.labels.clone(),
+            )),
             _ => None,
         })
         .collect()
@@ -374,10 +387,14 @@ fn build_alert_occurrences(
 async fn record_occurrences(
     state: &AppState,
     rule: &RuleDefinition,
-    occurrences: Vec<AlertOccurrence>,
+    occurrences: Vec<(AlertOccurrence, BTreeMap<String, String>)>,
 ) {
-    for occurrence in occurrences {
-        if let Err(error) = state.store.insert_alert_occurrence(occurrence).await {
+    for (occurrence, labels) in occurrences {
+        if let Err(error) = state
+            .store
+            .insert_alert_occurrence(occurrence, labels)
+            .await
+        {
             logger::error!(tag = "evaluator_record_failed", rule_id = %rule.id, error = ?error, "Failed to record alert occurrence");
         }
     }
@@ -736,5 +753,193 @@ mod tests {
             datetime!(2026-03-18 10:05:00)
         )
         .is_err());
+    }
+
+    fn map(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    fn label_error(rule_labels: &[(&str, &str)], data_labels: &[(&str, &str)]) -> String {
+        format_error_report(
+            &alert_labels(
+                "r1",
+                &map(rule_labels),
+                &map(data_labels),
+                AlertEvaluationLevel::Warning,
+                datetime!(2026-03-18 10:00:00),
+            )
+            .unwrap_err(),
+        )
+    }
+
+    #[test]
+    fn labels_merge_rule_and_data_with_data_winning_and_engine_labels_added() {
+        let labels = alert_labels(
+            "r1",
+            &map(&[
+                ("Service", " router "),
+                ("flow", "rule"),
+                ("team", "payments"),
+            ]),
+            &map(&[("flow", "A"), ("Team", "  "), ("pod", "")]),
+            AlertEvaluationLevel::Critical,
+            datetime!(2026-03-18 10:00:00),
+        )
+        .unwrap();
+        assert_eq!(
+            labels,
+            map(&[
+                ("service", "router"),
+                ("flow", "A"),
+                ("team", "payments"),
+                ("severity", "critical"),
+                ("date", "2026-03-18"),
+                ("week", "2026-W12"),
+            ])
+        );
+    }
+
+    #[test]
+    fn date_and_week_are_in_ist_including_year_edges() {
+        let labels = |at| {
+            alert_labels(
+                "r1",
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                AlertEvaluationLevel::Info,
+                at,
+            )
+            .unwrap()
+        };
+        let new_year = labels(datetime!(2026-12-31 20:00:00));
+        assert_eq!(new_year.get("date").map(String::as_str), Some("2027-01-01"));
+        assert_eq!(new_year.get("week").map(String::as_str), Some("2026-W53"));
+        let before_midnight = labels(datetime!(2026-12-31 18:29:59));
+        assert_eq!(
+            before_midnight.get("date").map(String::as_str),
+            Some("2026-12-31")
+        );
+        let iso_next_year = labels(datetime!(2024-12-30 00:00:00));
+        assert_eq!(
+            iso_next_year.get("date").map(String::as_str),
+            Some("2024-12-30")
+        );
+        assert_eq!(
+            iso_next_year.get("week").map(String::as_str),
+            Some("2025-W01")
+        );
+        assert_eq!(
+            labels(datetime!(2026-03-18 10:00:00))
+                .get("severity")
+                .map(String::as_str),
+            Some("info")
+        );
+    }
+
+    #[test]
+    fn label_count_is_limited_to_forty_before_engine_labels() {
+        let forty: Vec<(String, String)> =
+            (0..40).map(|i| (format!("k{i}"), "v".to_owned())).collect();
+        let data: BTreeMap<String, String> = forty.into_iter().collect();
+        let labels = alert_labels(
+            "r1",
+            &BTreeMap::new(),
+            &data,
+            AlertEvaluationLevel::Warning,
+            datetime!(2026-03-18 10:00:00),
+        )
+        .unwrap();
+        assert_eq!(labels.len(), 43);
+        let mut data = data;
+        data.insert("k40".to_owned(), "v".to_owned());
+        let error = format_error_report(
+            &alert_labels(
+                "r1",
+                &map(&[("service", "router")]),
+                &data,
+                AlertEvaluationLevel::Warning,
+                datetime!(2026-03-18 10:00:00),
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(error, "rule r1 produced 42 labels; max 40");
+    }
+
+    #[test]
+    fn label_keys_and_values_are_validated() {
+        let long_value = "x".repeat(312);
+        assert_eq!(
+            label_error(&[], &[("msg", long_value.as_str())]),
+            "label msg value is 312 chars; max 255"
+        );
+        let unicode = "é".repeat(255);
+        let labels = alert_labels(
+            "r1",
+            &BTreeMap::new(),
+            &map(&[("msg", unicode.as_str())]),
+            AlertEvaluationLevel::Warning,
+            datetime!(2026-03-18 10:00:00),
+        )
+        .unwrap();
+        assert_eq!(
+            labels.get("msg").map(String::as_str),
+            Some(unicode.as_str())
+        );
+        let unicode = "é".repeat(256);
+        assert_eq!(
+            label_error(&[], &[("msg", unicode.as_str())]),
+            "label msg value is 256 chars; max 255"
+        );
+        let long_key = "k".repeat(65);
+        assert_eq!(
+            label_error(&[], &[(long_key.as_str(), "v")]),
+            format!("label key {long_key} is 65 chars; max 64")
+        );
+        assert!(alert_labels(
+            "r1",
+            &BTreeMap::new(),
+            &map(&[("k".repeat(64).as_str(), "v")]),
+            AlertEvaluationLevel::Warning,
+            datetime!(2026-03-18 10:00:00),
+        )
+        .is_ok());
+        assert_eq!(
+            label_error(&[], &[("bad-key", "v")]),
+            "label key bad-key has characters outside [a-z0-9_.]"
+        );
+        assert_eq!(
+            label_error(&[], &[("bad\0key", "v")]),
+            "label key bad\0key has characters outside [a-z0-9_.]"
+        );
+        assert_eq!(label_error(&[], &[("", "v")]), "label key is empty");
+        assert_eq!(
+            label_error(&[], &[("msg", "a\0b")]),
+            "label msg value contains a NUL byte"
+        );
+    }
+
+    #[test]
+    fn case_clashes_and_reserved_keys_are_rejected() {
+        assert_eq!(
+            label_error(&[], &[("Node", "a"), ("node", "b")]),
+            "label node is set more than once with different case"
+        );
+        assert_eq!(
+            label_error(&[], &[("Node", "a"), ("node", "")]),
+            "label node is set more than once with different case"
+        );
+        for key in ["rule", "severity", "date", "week", "datasource", "Severity"] {
+            assert_eq!(
+                label_error(&[], &[(key, "x")]),
+                format!("label {} is reserved", key.to_lowercase())
+            );
+        }
+        assert_eq!(
+            label_error(&[("severity", "x")], &[]),
+            "label severity is reserved"
+        );
     }
 }
