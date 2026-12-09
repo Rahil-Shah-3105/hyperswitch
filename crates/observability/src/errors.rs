@@ -17,6 +17,7 @@ pub mod actix;
 pub mod types;
 
 use common_utils::errors::ErrorSwitch;
+use diesel_models::errors::DatabaseError;
 use thiserror::Error;
 
 use crate::{
@@ -117,6 +118,15 @@ pub enum ObservabilityError {
     #[error("Alert occurrence not found")]
     AlertOccurrenceNotFound,
 
+    #[error("Alert action not found")]
+    AlertActionNotFound,
+
+    #[error("Alert action was changed by someone else")]
+    AlertActionVersionConflict,
+
+    #[error("Invalid value provided: {field_name}")]
+    InvalidDataValue { field_name: &'static str },
+
     /// The path named a destination that is not configured.
     #[error("No destination is configured under `{destination}`")]
     UnknownDestination {
@@ -135,6 +145,44 @@ pub enum ObservabilityError {
 
 /// The result type for request handling.
 pub type ObservabilityApiResult<T> = error_stack::Result<T, ObservabilityError>;
+
+pub trait StorageErrorExt<T> {
+    #[track_caller]
+    fn to_not_found_response(
+        self,
+        not_found_response: ObservabilityError,
+    ) -> ObservabilityApiResult<T>;
+
+    #[track_caller]
+    fn to_duplicate_response(
+        self,
+        duplicate_response: ObservabilityError,
+    ) -> ObservabilityApiResult<T>;
+}
+
+impl<T> StorageErrorExt<T> for error_stack::Result<T, DatabaseError> {
+    #[track_caller]
+    fn to_not_found_response(
+        self,
+        not_found_response: ObservabilityError,
+    ) -> ObservabilityApiResult<T> {
+        self.map_err(|err| match err.current_context() {
+            DatabaseError::NotFound => err.change_context(not_found_response),
+            _ => err.change_context(ObservabilityError::InternalServerError),
+        })
+    }
+
+    #[track_caller]
+    fn to_duplicate_response(
+        self,
+        duplicate_response: ObservabilityError,
+    ) -> ObservabilityApiResult<T> {
+        self.map_err(|err| match err.current_context() {
+            DatabaseError::UniqueViolation => err.change_context(duplicate_response),
+            _ => err.change_context(ObservabilityError::InternalServerError),
+        })
+    }
+}
 
 impl ErrorSwitch<ApiErrorResponse> for ObservabilityError {
     fn switch(&self) -> ApiErrorResponse {
@@ -187,6 +235,19 @@ impl ErrorSwitch<ApiErrorResponse> for ObservabilityError {
             Self::AlertOccurrenceNotFound => {
                 ApiErrorResponse::NotFound(ApiError::new("IR", 2, "Alert occurrence not found"))
             }
+            Self::AlertActionNotFound => {
+                ApiErrorResponse::NotFound(ApiError::new("IR", 2, "Alert action not found"))
+            }
+            Self::AlertActionVersionConflict => ApiErrorResponse::BadRequest(ApiError::new(
+                "IR",
+                4,
+                "Alert action was changed by someone else; reload and retry",
+            )),
+            Self::InvalidDataValue { field_name } => ApiErrorResponse::BadRequest(ApiError::new(
+                "IR",
+                4,
+                format!("Invalid value provided: {field_name}"),
+            )),
             Self::UnknownDestination { .. } => {
                 ApiErrorResponse::NotFound(ApiError::new("IR", 2, "Unknown destination"))
             }

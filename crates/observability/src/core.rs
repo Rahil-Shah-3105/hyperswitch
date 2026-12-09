@@ -6,6 +6,7 @@
 //! Distinct from [`crate::domain`], which holds the traits and the types they exchange: `domain`
 //! says what delivering an alert *is*, `core` says what one HTTP request does about it.
 
+pub mod alert_action;
 pub mod alert_evaluation;
 pub mod alert_occurrence;
 pub mod alert_rules;

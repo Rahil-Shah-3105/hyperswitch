@@ -12,6 +12,8 @@
 //! may have to ask another service: [`JwtAuth`] asks the router.
 
 use actix_web::http::header::{HeaderMap, AUTHORIZATION};
+use base64::Engine;
+use common_utils::consts::BASE64_ENGINE_URL_SAFE_NO_PAD;
 use error_stack::report;
 use hyperswitch_masking::{PeekInterface, Secret};
 
@@ -41,6 +43,20 @@ pub fn get_jwt_from_authorization_header(
 /// which each declare their own copy. It says "service-to-service" where the router's `api-key`
 /// says "merchant credential", and this is the former.
 pub const X_INTERNAL_API_KEY: &str = "X-Internal-Api-Key";
+
+#[derive(serde::Deserialize)]
+struct UserClaims {
+    user_id: String,
+}
+
+pub fn get_user_id_from_jwt(headers: &HeaderMap) -> Option<String> {
+    let token = get_jwt_from_authorization_header(headers).ok()?;
+    let payload = token.peek().split('.').nth(1)?;
+    let claims = BASE64_ENGINE_URL_SAFE_NO_PAD.decode(payload).ok()?;
+    serde_json::from_slice::<UserClaims>(&claims)
+        .ok()
+        .map(|claims| claims.user_id)
+}
 
 /// A way of authenticating a request.
 ///

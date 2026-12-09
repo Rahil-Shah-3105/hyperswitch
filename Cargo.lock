@@ -6337,6 +6337,7 @@ dependencies = [
  "api_models",
  "async-bb8-diesel",
  "async-trait",
+ "base64 0.22.1",
  "bb8",
  "clap 4.5.38",
  "cloud_services",
