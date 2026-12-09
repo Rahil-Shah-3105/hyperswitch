@@ -47,7 +47,6 @@ pub struct AlertActionMetadataV1 {
     pub status: AlertActionDataStatus,
     pub thread_id: Option<String>,
     pub message_id: Option<String>,
-    pub decided_by: Option<String>,
     pub error: Option<String>,
 }
 

@@ -1,4 +1,4 @@
-mod alert_action;
+pub mod alert_action;
 pub mod grafana_cloudwatch;
 pub mod grafana_loki;
 
@@ -16,7 +16,7 @@ use external_services::metrics_provider::{
 };
 use futures::future::join_all;
 use hyperswitch_masking::Secret;
-use time::{Duration, OffsetDateTime, PrimitiveDateTime, UtcOffset};
+use time::{Duration, OffsetDateTime, PrimitiveDateTime};
 
 use crate::{
     core::notifier,
@@ -29,8 +29,8 @@ use crate::{
         alert_occurrence::{AlertOccurrence, AlertOccurrenceData, AlertOccurrenceDataV1},
         alert_rules::next_run_after,
         evaluator::{
-            AlertEvaluationLevel, Breach, Delivery, Evaluation, EvaluatorError, EvaluatorResult,
-            Notification, RuleDefinition, RuleRun,
+            alert_labels, AlertEvaluationLevel, AlertOccurrenceDetails, Breach, Delivery,
+            Evaluation, EvaluatorError, EvaluatorResult, Notification, RuleDefinition, RuleRun,
         },
     },
     errors::{ObservabilityApiResult, ObservabilityError},
@@ -42,10 +42,6 @@ use crate::{
 };
 
 const LOOKBACK_SECONDS: u32 = 300;
-const MAX_LABELS: usize = 40;
-const MAX_LABEL_KEY_CHARS: usize = 64;
-const MAX_LABEL_VALUE_CHARS: usize = 255;
-const RESERVED_LABELS: [&str; 5] = ["rule", "severity", "date", "week", "datasource"];
 
 #[async_trait::async_trait]
 pub trait AlertEvaluator<Q>: Send + Sync
@@ -122,9 +118,9 @@ pub async fn notify(
                 let state = state.clone();
                 async move {
                     let runs = evaluate_rule(&state, rule, now).await;
-                    let fires = build_alert_occurrences(rule, &runs, now);
+                    let occurrences = build_alert_occurrences(rule, &runs, now);
                     let has_failed_run = runs.iter().any(|run| matches!(run, RuleRun::Failed { .. }));
-                    let actions = match fires.is_empty() && !has_failed_run {
+                    let actions = match occurrences.is_empty() && !has_failed_run {
                         true => Vec::new(),
                         false => super::alert_action::list_rule_actions(&state, &rule.id)
                             .await
@@ -166,8 +162,8 @@ pub async fn notify(
                         }
                     }))
                     .await;
-                    let fires = record_occurrences(&state, rule, fires).await;
-                    alert_action::apply_alert_actions(&state, &actions, fires, now).await;
+                    let occurrences = record_occurrences(&state, rule, occurrences).await;
+                    alert_action::apply_alert_actions(&state, &actions, occurrences, now).await;
                     responses
                 }
             }),
@@ -322,78 +318,6 @@ fn rule_run(
     })
 }
 
-fn alert_labels(
-    rule_id: &str,
-    rule_labels: &BTreeMap<String, String>,
-    data_labels: &BTreeMap<String, String>,
-    level: AlertEvaluationLevel,
-    created_at: PrimitiveDateTime,
-) -> EvaluatorResult<BTreeMap<String, String>> {
-    let mut labels = normalise_labels(rule_labels)?;
-    labels.extend(normalise_labels(data_labels)?);
-    if labels.len() > MAX_LABELS {
-        return Err(Report::new(EvaluatorError::InvalidLabel(format!(
-            "rule {rule_id} produced {} labels; max {MAX_LABELS}",
-            labels.len()
-        ))));
-    }
-    let ist = created_at
-        .assume_utc()
-        .to_offset(UtcOffset::from_hms(5, 30, 0).change_context(EvaluatorError::InvalidTimeRange)?);
-    let (year, week, _) = ist.to_iso_week_date();
-    labels.insert("severity".to_owned(), level.to_string().to_lowercase());
-    labels.insert("date".to_owned(), ist.date().to_string());
-    labels.insert("week".to_owned(), format!("{year}-W{week:02}"));
-    Ok(labels)
-}
-
-fn normalise_labels(
-    labels: &BTreeMap<String, String>,
-) -> EvaluatorResult<BTreeMap<String, String>> {
-    let mut normalised = BTreeMap::new();
-    for (key, value) in labels {
-        let key = key.to_lowercase();
-        let invalid = |message: String| Report::new(EvaluatorError::InvalidLabel(message));
-        if RESERVED_LABELS.contains(&key.as_str()) {
-            return Err(invalid(format!("label {key} is reserved")));
-        }
-        if key.is_empty() {
-            return Err(invalid("label key is empty".to_owned()));
-        }
-        let key_chars = key.chars().count();
-        if key_chars > MAX_LABEL_KEY_CHARS {
-            return Err(invalid(format!(
-                "label key {key} is {key_chars} chars; max {MAX_LABEL_KEY_CHARS}"
-            )));
-        }
-        if !key
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.')
-        {
-            return Err(invalid(format!(
-                "label key {key} has characters outside [a-z0-9_.]"
-            )));
-        }
-        let value = value.trim();
-        if value.contains('\0') {
-            return Err(invalid(format!("label {key} value contains a NUL byte")));
-        }
-        let value_chars = value.chars().count();
-        if value_chars > MAX_LABEL_VALUE_CHARS {
-            return Err(invalid(format!(
-                "label {key} value is {value_chars} chars; max {MAX_LABEL_VALUE_CHARS}"
-            )));
-        }
-        if normalised.insert(key.clone(), value.to_owned()).is_some() {
-            return Err(invalid(format!(
-                "label {key} is set more than once with different case"
-            )));
-        }
-    }
-    normalised.retain(|_, value| !value.is_empty());
-    Ok(normalised)
-}
-
 async fn evaluate_rule(
     state: &AppState,
     rule: &RuleDefinition,
@@ -445,7 +369,7 @@ fn build_alert_occurrences(
     rule: &RuleDefinition,
     runs: &[RuleRun],
     now: PrimitiveDateTime,
-) -> Vec<alert_action::AlertFire> {
+) -> Vec<AlertOccurrenceDetails> {
     runs.iter()
         .filter_map(|run| match run {
             RuleRun::Evaluated {
@@ -453,7 +377,7 @@ fn build_alert_occurrences(
                 labels: _,
                 breach: Some(breach),
                 notification: Some(notification),
-            } => Some(alert_action::AlertFire {
+            } => Some(AlertOccurrenceDetails {
                 level: *level,
                 occurrence: AlertOccurrence {
                     id: generate_time_ordered_id("occ"),
@@ -482,16 +406,19 @@ fn build_alert_occurrences(
 async fn record_occurrences(
     state: &AppState,
     rule: &RuleDefinition,
-    fires: Vec<alert_action::AlertFire>,
-) -> Vec<alert_action::AlertFire> {
-    let mut recorded = Vec::with_capacity(fires.len());
-    for fire in fires {
+    occurrences: Vec<AlertOccurrenceDetails>,
+) -> Vec<AlertOccurrenceDetails> {
+    let mut recorded = Vec::with_capacity(occurrences.len());
+    for details in occurrences {
         match state
             .store
-            .insert_alert_occurrence(fire.occurrence, fire.labels.clone())
+            .insert_alert_occurrence(details.occurrence, details.labels.clone())
             .await
         {
-            Ok(occurrence) => recorded.push(alert_action::AlertFire { occurrence, ..fire }),
+            Ok(occurrence) => recorded.push(AlertOccurrenceDetails {
+                occurrence,
+                ..details
+            }),
             Err(error) => {
                 logger::error!(tag = "evaluator_record_failed", rule_id = %rule.id, error = ?error, "Failed to record alert occurrence")
             }

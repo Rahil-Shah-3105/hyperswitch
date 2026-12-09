@@ -160,7 +160,7 @@ pub async fn reorder_alert_actions(
     Ok(())
 }
 
-pub(crate) async fn list_rule_actions(
+pub async fn list_rule_actions(
     state: &AppState,
     rule_id: &str,
 ) -> ObservabilityApiResult<Vec<AlertAction>> {
