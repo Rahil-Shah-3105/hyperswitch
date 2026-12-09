@@ -1,5 +1,5 @@
 use diesel_models::{
-    observability::{alert_action as storage, alert_action_data as data_storage, alert_label},
+    observability::{alert_action as storage, alert_action_data as data_storage},
     StorageResult,
 };
 
@@ -14,7 +14,10 @@ pub trait AlertActionInterface {
 
     async fn find_alert_action_by_id(&self, id: String) -> StorageResult<domain::AlertAction>;
 
-    async fn list_alert_actions(&self) -> StorageResult<Vec<domain::AlertAction>>;
+    async fn list_alert_actions(
+        &self,
+        params: domain::AlertActionListParams,
+    ) -> StorageResult<Vec<domain::AlertAction>>;
 
     async fn update_alert_action_priorities(
         &self,
@@ -31,13 +34,6 @@ pub trait AlertActionInterface {
         occurrence_id: String,
         action_id: String,
     ) -> StorageResult<Option<domain::AlertActionData>>;
-
-    async fn find_previous_alert_occurrence_id_by_rule_id_labels_optional(
-        &self,
-        rule_id: String,
-        occurrence_id: String,
-        labels: Vec<(String, String)>,
-    ) -> StorageResult<Option<String>>;
 }
 
 #[async_trait::async_trait]
@@ -58,8 +54,11 @@ impl AlertActionInterface for Store {
             .map(domain::AlertAction::from)
     }
 
-    async fn list_alert_actions(&self) -> StorageResult<Vec<domain::AlertAction>> {
-        storage::AlertAction::list(&self.connection().await?)
+    async fn list_alert_actions(
+        &self,
+        params: domain::AlertActionListParams,
+    ) -> StorageResult<Vec<domain::AlertAction>> {
+        storage::AlertAction::list(&self.connection().await?, params.rule_id)
             .await
             .map(|actions| actions.into_iter().map(domain::AlertAction::from).collect())
     }
@@ -93,20 +92,5 @@ impl AlertActionInterface for Store {
         )
         .await
         .map(|data| data.map(domain::AlertActionData::from))
-    }
-
-    async fn find_previous_alert_occurrence_id_by_rule_id_labels_optional(
-        &self,
-        rule_id: String,
-        occurrence_id: String,
-        labels: Vec<(String, String)>,
-    ) -> StorageResult<Option<String>> {
-        alert_label::AlertLabel::find_optional_previous_occurrence_id_by_rule_id_labels(
-            &self.connection().await?,
-            rule_id,
-            occurrence_id,
-            labels,
-        )
-        .await
     }
 }

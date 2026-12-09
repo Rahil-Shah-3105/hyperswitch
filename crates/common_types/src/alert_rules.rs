@@ -70,14 +70,6 @@ pub struct AlertThresholds {
     pub severities: BTreeMap<Severity, SeverityThreshold>,
 }
 
-impl AlertThresholds {
-    pub fn error_destination(&self) -> Option<&str> {
-        self.severities
-            .first_key_value()
-            .map(|(_, threshold)| threshold.destination.as_str())
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeverityThreshold {
@@ -122,7 +114,7 @@ impl fmt::Display for CloudwatchStatistic {
     }
 }
 
-/// Ordered highest priority first for threshold and error-destination selection.
+/// Ordered highest priority first for threshold selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
@@ -182,30 +174,6 @@ mod tests {
         assert_eq!(
             severities,
             [Severity::Critical, Severity::Warning, Severity::Info]
-        );
-    }
-
-    #[test]
-    fn error_destination_uses_highest_priority_threshold() {
-        let threshold = |destination: &str| SeverityThreshold {
-            threshold: 1.0,
-            comparison_operator: ComparisonOperator::GreaterThanThreshold,
-            description: String::new(),
-            destination: destination.to_owned(),
-        };
-        let thresholds = AlertThresholds {
-            severities: BTreeMap::from([
-                (Severity::Warning, threshold("warning")),
-                (Severity::Critical, threshold("critical")),
-            ]),
-        };
-        assert_eq!(thresholds.error_destination(), Some("critical"));
-        assert_eq!(
-            AlertThresholds {
-                severities: BTreeMap::new(),
-            }
-            .error_destination(),
-            None
         );
     }
 

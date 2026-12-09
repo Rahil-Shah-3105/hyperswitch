@@ -1,7 +1,7 @@
 use actix_web::{web, HttpRequest, HttpResponse};
 use api_models::observability::alert_action::{
-    AlertActionCreateRequest, AlertActionDeactivateRequest, AlertActionReorderRequest,
-    AlertActionUpdateRequest,
+    AlertActionCreateRequest, AlertActionDeactivateRequest, AlertActionListConstraints,
+    AlertActionReorderRequest, AlertActionUpdateRequest,
 };
 
 use crate::{auth, core, services, state::AppState};
@@ -27,12 +27,16 @@ pub async fn alert_action_create(
     .await
 }
 
-pub async fn alert_action_list(state: web::Data<AppState>, request: HttpRequest) -> HttpResponse {
+pub async fn alert_action_list(
+    state: web::Data<AppState>,
+    request: HttpRequest,
+    query: web::Query<AlertActionListConstraints>,
+) -> HttpResponse {
     services::server_wrap(
         state.get_ref().clone(),
         &request,
-        (),
-        |state, _| core::alert_action::list_alert_actions(state),
+        query.into_inner(),
+        core::alert_action::list_alert_actions,
         &auth::JwtAuth {
             permission: READ_PERMISSION,
         },
@@ -49,7 +53,7 @@ pub async fn alert_action_retrieve(
         state.get_ref().clone(),
         &request,
         action_id.into_inner(),
-        |state, action_id| core::alert_action::retrieve_alert_action(state, action_id),
+        core::alert_action::retrieve_alert_action,
         &auth::JwtAuth {
             permission: READ_PERMISSION,
         },
@@ -110,7 +114,7 @@ pub async fn alert_action_reorder(
         state.get_ref().clone(),
         &request,
         payload.into_inner(),
-        |state, payload| core::alert_action::reorder_alert_actions(state, payload),
+        core::alert_action::reorder_alert_actions,
         &auth::JwtAuth {
             permission: WRITE_PERMISSION,
         },

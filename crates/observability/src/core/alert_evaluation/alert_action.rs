@@ -1,72 +1,80 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
+use hyperswitch_masking::Secret;
 use time::PrimitiveDateTime;
 
-use super::{build_chat_notify_request, format_error_report};
+use super::format_error_report;
 use crate::{
     core::notifier,
-    domain::notifier::Outcome,
+    domain::notifier::{
+        chat::{AlertState, ChatAlert},
+        Outcome,
+    },
     domain_models::{
         alert_action::{
             AlertAction, AlertActionConfig, AlertActionData, AlertActionDataStatus,
-            AlertActionMetadata, AlertActionMetadataV1, AlertActionStatus, GroupingConfig,
-            MatchOperator, Matcher, NotificationConfig, SilenceConfig,
+            AlertActionMetadata, AlertActionMetadataV1, GroupingConfig, MatchOperator, Matcher,
+            NotificationConfig, SilenceConfig,
         },
         alert_occurrence::AlertOccurrence,
-        evaluator::Notification,
+        evaluator::{AlertEvaluationLevel, Notification},
     },
     logger,
     state::AppState,
+    types::ChatNotifyRequest,
 };
+
+pub(super) struct AlertFire {
+    pub(super) level: AlertEvaluationLevel,
+    pub(super) occurrence: AlertOccurrence,
+    pub(super) labels: BTreeMap<String, String>,
+    pub(super) notification: Notification,
+}
 
 struct ActionFlow<'a> {
     occurrence: &'a AlertOccurrence,
+    labels: &'a BTreeMap<String, String>,
     context: ActionContext,
 }
 
 struct ActionContext {
-    silenced_by: Option<String>,
+    notification: NotificationContext,
+}
+
+struct NotificationContext {
+    is_silenced: bool,
+    decided_by: Option<String>,
     previous_occurrence_id: Option<String>,
 }
 
 pub(super) async fn apply_alert_actions(
     state: &AppState,
     actions: &[AlertAction],
-    mut fires: Vec<(AlertOccurrence, Notification)>,
+    fires: Vec<AlertFire>,
     now: PrimitiveDateTime,
 ) {
-    let mut destinations = HashSet::new();
-    let chain: Vec<&AlertAction> = actions
-        .iter()
-        .filter(|action| action.status == AlertActionStatus::Active)
-        .filter(|action| match &action.config {
-            AlertActionConfig::Notification(config) => {
-                let first = destinations.insert(config.destination.as_str());
-                if !first {
-                    logger::warn!(tag = "alert_action_duplicate_destination", action_id = %action.id, destination = %config.destination, "Skipping a notification action whose destination an earlier action already notifies");
-                }
-                first
-            }
-            AlertActionConfig::Silence(_) | AlertActionConfig::Grouping(_) => true,
-        })
-        .collect();
-    fires.sort_by(|(left, _), (right, _)| left.id.cmp(&right.id));
-    for (occurrence, notification) in &fires {
+    for fire in &fires {
         let mut flow = ActionFlow {
-            occurrence,
+            occurrence: &fire.occurrence,
+            labels: &fire.labels,
             context: ActionContext {
-                silenced_by: None,
-                previous_occurrence_id: None,
+                notification: NotificationContext {
+                    is_silenced: false,
+                    decided_by: None,
+                    previous_occurrence_id: None,
+                },
             },
         };
-        for action in &chain {
-            flow = match &action.config {
-                AlertActionConfig::Silence(config) => apply_silence(flow, action, config, now),
-                AlertActionConfig::Grouping(config) => apply_grouping(state, flow, config).await,
-                AlertActionConfig::Notification(config) => {
-                    apply_notification(state, flow, action, config, notification, now).await
+        for action in actions {
+            match &action.config {
+                AlertActionConfig::Silence(config) => apply_silence(&mut flow, action, config, now),
+                AlertActionConfig::Grouping(config) => {
+                    apply_grouping(state, &mut flow, config).await
                 }
-            };
+                AlertActionConfig::Notification(config) => {
+                    apply_notification(state, &flow, action, config, fire, now).await
+                }
+            }
         }
     }
 }
@@ -78,41 +86,35 @@ fn labels_match(matchers: &[Matcher], labels: &BTreeMap<String, String>) -> bool
 }
 
 fn apply_silence<'a>(
-    mut flow: ActionFlow<'a>,
+    flow: &mut ActionFlow<'a>,
     action: &AlertAction,
     config: &SilenceConfig,
     now: PrimitiveDateTime,
-) -> ActionFlow<'a> {
-    if labels_match(&config.matchers, &flow.occurrence.labels)
+) {
+    if labels_match(&config.matchers, flow.labels)
         && config.starts_at <= now
         && now < config.ends_at
     {
-        flow.context.silenced_by = Some(action.id.clone());
+        flow.context.notification.is_silenced = true;
+        flow.context.notification.decided_by = Some(action.id.clone());
     }
-    flow
 }
 
-async fn apply_grouping<'a>(
-    state: &AppState,
-    mut flow: ActionFlow<'a>,
-    config: &GroupingConfig,
-) -> ActionFlow<'a> {
-    if !labels_match(&config.matchers, &flow.occurrence.labels) {
-        return flow;
+async fn apply_grouping<'a>(state: &AppState, flow: &mut ActionFlow<'a>, config: &GroupingConfig) {
+    if !labels_match(&config.matchers, flow.labels) {
+        return;
     }
     let Some(group) = config
         .group_by
         .iter()
         .map(|key| {
-            flow.occurrence
-                .labels
+            flow.labels
                 .get(key)
                 .map(|value| (key.clone(), value.clone()))
         })
         .collect::<Option<Vec<_>>>()
     else {
-        flow.context.previous_occurrence_id = None;
-        return flow;
+        return;
     };
     match state
         .store
@@ -123,23 +125,22 @@ async fn apply_grouping<'a>(
         )
         .await
     {
-        Ok(previous) => flow.context.previous_occurrence_id = previous,
+        Ok(previous) => flow.context.notification.previous_occurrence_id = previous,
         Err(error) => {
             logger::error!(tag = "alert_action_failed", occurrence_id = %flow.occurrence.id, error = ?error, "Failed to find the previous fire in the group")
         }
     }
-    flow
 }
 
 async fn apply_notification<'a>(
     state: &AppState,
-    flow: ActionFlow<'a>,
+    flow: &ActionFlow<'a>,
     action: &AlertAction,
     config: &NotificationConfig,
-    notification: &Notification,
+    fire: &AlertFire,
     now: PrimitiveDateTime,
-) -> ActionFlow<'a> {
-    let thread_id = match &flow.context.previous_occurrence_id {
+) {
+    let thread_id = match &flow.context.notification.previous_occurrence_id {
         Some(previous) => {
             match state
                 .store
@@ -149,10 +150,12 @@ async fn apply_notification<'a>(
                 )
                 .await
             {
-                Ok(data) => data.and_then(|data| {
-                    let AlertActionMetadata::V1(metadata) = data.metadata;
-                    metadata.thread_id
-                }),
+                Ok(data) => data
+                    .filter(|data| data.action_version == action.version)
+                    .and_then(|data| {
+                        let AlertActionMetadata::V1(metadata) = data.metadata;
+                        metadata.thread_id
+                    }),
                 Err(error) => {
                     logger::error!(tag = "alert_action_failed", occurrence_id = %flow.occurrence.id, action_id = %action.id, error = ?error, "Failed to find the previous fire's thread");
                     None
@@ -161,19 +164,19 @@ async fn apply_notification<'a>(
         }
         None => None,
     };
-    let severity = flow.occurrence.labels.get("severity");
-    let metadata = match &flow.context.silenced_by {
-        Some(silence_id) => AlertActionMetadata::V1(AlertActionMetadataV1 {
+    let metadata = match flow.context.notification.is_silenced {
+        true => AlertActionMetadata::V1(AlertActionMetadataV1 {
             status: AlertActionDataStatus::Muted,
             thread_id,
             message_id: None,
-            decided_by: Some(silence_id.clone()),
+            decided_by: flow.context.notification.decided_by.clone(),
             error: None,
         }),
-        None if !config
-            .severities
-            .iter()
-            .any(|allowed| severity == Some(&allowed.to_string())) =>
+        false
+            if !config
+                .severities
+                .iter()
+                .any(|severity| AlertEvaluationLevel::from(*severity) == fire.level) =>
         {
             AlertActionMetadata::V1(AlertActionMetadataV1 {
                 status: AlertActionDataStatus::Skipped,
@@ -183,11 +186,20 @@ async fn apply_notification<'a>(
                 error: None,
             })
         }
-        None => {
+        false => {
             let (status, message_id, error) = match notifier::notify_chat(
                 state.clone(),
                 &config.destination,
-                build_chat_notify_request(notification, thread_id.clone()),
+                ChatNotifyRequest {
+                    text: Secret::new(fire.notification.message.clone()),
+                    reply_to: thread_id.clone(),
+                    alert: Some(ChatAlert {
+                        state: AlertState::Firing,
+                        severity: fire.notification.severity,
+                        title: Secret::new(fire.notification.title.clone()),
+                        region: Some(fire.notification.region.clone()),
+                    }),
+                },
             )
             .await
             {
@@ -231,7 +243,6 @@ async fn apply_notification<'a>(
     {
         logger::error!(tag = "alert_action_failed", occurrence_id = %flow.occurrence.id, action_id = %action.id, error = ?error, "Failed to record the notification action result");
     }
-    flow
 }
 
 #[cfg(test)]
@@ -239,7 +250,10 @@ mod tests {
     use time::macros::datetime;
 
     use super::*;
-    use crate::domain_models::alert_occurrence::{AlertOccurrenceData, AlertOccurrenceDataV1};
+    use crate::domain_models::{
+        alert_action::AlertActionStatus,
+        alert_occurrence::{AlertOccurrenceData, AlertOccurrenceDataV1},
+    };
 
     fn matcher(key: &str, op: MatchOperator, value: &str) -> Matcher {
         Matcher {
@@ -300,8 +314,8 @@ mod tests {
             }),
             created_at: datetime!(2026-12-07 10:00:00),
             last_modified_at: datetime!(2026-12-07 10:00:00),
-            labels: BTreeMap::from([("cluster".to_owned(), "c1".to_owned())]),
         };
+        let labels = BTreeMap::from([("cluster".to_owned(), "c1".to_owned())]);
         let config = SilenceConfig {
             matchers: vec![matcher("cluster", MatchOperator::Eq, "c1")],
             starts_at: datetime!(2026-12-07 10:00:00),
@@ -319,16 +333,19 @@ mod tests {
             created_at: datetime!(2026-12-07 09:00:00),
         };
         let silenced_at = |now| {
-            let flow = ActionFlow {
+            let mut flow = ActionFlow {
                 occurrence: &occurrence,
+                labels: &labels,
                 context: ActionContext {
-                    silenced_by: None,
-                    previous_occurrence_id: None,
+                    notification: NotificationContext {
+                        is_silenced: false,
+                        decided_by: None,
+                        previous_occurrence_id: None,
+                    },
                 },
             };
-            apply_silence(flow, &action, &config, now)
-                .context
-                .silenced_by
+            apply_silence(&mut flow, &action, &config, now);
+            flow.context.notification.decided_by
         };
         assert_eq!(silenced_at(datetime!(2026-12-07 09:59:59.999999)), None);
         assert_eq!(

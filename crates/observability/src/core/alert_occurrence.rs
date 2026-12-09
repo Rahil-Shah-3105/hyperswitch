@@ -1,14 +1,13 @@
 //! Per-request logic for recorded alert fires.
 
 use api_models::observability::alert_occurrence as api;
-use diesel_models::errors::DatabaseError;
 use error_stack::ResultExt;
 
 use crate::{
     domain_models::alert_occurrence::{
         AlertOccurrence, AlertOccurrenceCursor, AlertOccurrencePage, CursorDirection,
     },
-    errors::{ObservabilityApiResult, ObservabilityError},
+    errors::{ObservabilityApiResult, ObservabilityError, StorageErrorExt},
     state::AppState,
 };
 
@@ -18,16 +17,10 @@ pub async fn retrieve_alert_occurrence(
 ) -> ObservabilityApiResult<api::AlertOccurrenceResponse> {
     let occurrence = state
         .store
-        .find_alert_occurrence(id)
+        .find_alert_occurrence(id.clone())
         .await
-        .map_err(|error| {
-            let not_found = matches!(error.current_context(), DatabaseError::NotFound);
-            error.change_context(if not_found {
-                ObservabilityError::AlertOccurrenceNotFound
-            } else {
-                ObservabilityError::InternalServerError
-            })
-        })?;
+        .to_not_found_response(ObservabilityError::AlertOccurrenceNotFound)
+        .attach_printable_lazy(|| format!("Failed to find alert occurrence {id}"))?;
     build_alert_occurrence_response(occurrence)
 }
 

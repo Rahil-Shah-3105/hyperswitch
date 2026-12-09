@@ -51,6 +51,12 @@ pub struct AlertActionResponse {
     pub created_at: PrimitiveDateTime,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertActionListConstraints {
+    pub rule_id: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AlertActionListResponse {
     pub items: Vec<AlertActionResponse>,

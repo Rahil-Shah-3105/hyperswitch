@@ -38,11 +38,19 @@ impl AlertAction {
             })
     }
 
-    pub async fn list(conn: &DatabaseConnectionWithContext<'_>) -> StorageResult<Vec<Self>> {
-        let query = dsl::alert_action
-            .distinct_on(dsl::id)
-            .order((dsl::id, dsl::version.desc()))
-            .select(Self::as_select());
+    pub async fn list(
+        conn: &DatabaseConnectionWithContext<'_>,
+        rule_id: Option<String>,
+    ) -> StorageResult<Vec<Self>> {
+        let mut query = crate::list::into_boxed_list(
+            dsl::alert_action
+                .distinct_on(dsl::id)
+                .order((dsl::id, dsl::version.desc()))
+                .select(Self::as_select()),
+        );
+        if let Some(rule_id) = rule_id {
+            query = query.filter(dsl::rule_id.eq(rule_id));
+        }
         conn.track_load::<alert_action::table, _, _>(DatabaseOperation::Filter, query)
             .await
             .map_err(|error| report!(error).change_context(DatabaseError::Others))

@@ -25,7 +25,7 @@ use crate::{
         Outcome,
     },
     domain_models::{
-        alert_action::{AlertActionConfig, AlertActionStatus},
+        alert_action::AlertActionConfig,
         alert_occurrence::{AlertOccurrence, AlertOccurrenceData, AlertOccurrenceDataV1},
         alert_rules::next_run_after,
         evaluator::{
@@ -122,43 +122,51 @@ pub async fn notify(
                 let state = state.clone();
                 async move {
                     let runs = evaluate_rule(&state, rule, now).await;
-                    let occurrences = build_alert_occurrences(rule, &runs, now);
-                    let mut actions: Vec<_> = state
-                        .store
-                        .list_alert_actions()
-                        .await
-                        .unwrap_or_else(|error| {
-                            logger::error!(tag = "alert_action_failed", rule_id = %rule.id, error = ?error, "Failed to load alert actions");
-                            Vec::new()
+                    let fires = build_alert_occurrences(rule, &runs, now);
+                    let has_failed_run = runs.iter().any(|run| matches!(run, RuleRun::Failed { .. }));
+                    let actions = match fires.is_empty() && !has_failed_run {
+                        true => Vec::new(),
+                        false => super::alert_action::list_rule_actions(&state, &rule.id)
+                            .await
+                            .unwrap_or_else(|error| {
+                                logger::error!(tag = "alert_action_failed", rule_id = %rule.id, error = ?error, "Failed to load alert actions");
+                                Vec::new()
+                            }),
+                    };
+                    let mut destinations: Vec<&str> = actions
+                        .iter()
+                        .filter_map(|action| match &action.config {
+                            AlertActionConfig::Notification(config) => Some(config.destination.as_str()),
+                            AlertActionConfig::Silence(_) | AlertActionConfig::Grouping(_) => None,
                         })
-                        .into_iter()
-                        .filter(|action| action.rule_id == rule.id)
                         .collect();
-                    actions.sort_by_key(|action| action.priority);
-                    let notified_by_actions = actions.iter().any(|action| {
-                        action.status == AlertActionStatus::Active
-                            && matches!(action.config, AlertActionConfig::Notification(_))
-                    });
+                    destinations.sort_unstable();
+                    destinations.dedup();
+                    let destinations = &destinations;
                     let responses = join_all(runs.into_iter().map(|run| {
                         let state = state.clone();
                         async move {
-                            let notification = match &run {
-                                RuleRun::Evaluated { notification, .. } => {
-                                    notification.as_ref().filter(|_| !notified_by_actions)
+                            let delivery = match &run {
+                                RuleRun::Failed { notification, .. } if !destinations.is_empty() => {
+                                    let deliveries = join_all(destinations.iter().map(|destination| {
+                                        deliver_notification(state.clone(), destination, notification)
+                                    }))
+                                    .await;
+                                    Some(Delivery {
+                                        delivered: deliveries.iter().all(|delivery| delivery.delivered),
+                                        error: deliveries
+                                            .into_iter()
+                                            .filter_map(|delivery| delivery.error)
+                                            .reduce(|left, right| format!("{left}; {right}")),
+                                    })
                                 }
-                                RuleRun::Failed { notification, .. } => Some(notification),
-                            };
-                            let delivery = match notification {
-                                Some(notification) => {
-                                    Some(deliver_notification(state, notification).await)
-                                }
-                                None => None,
+                                RuleRun::Evaluated { .. } | RuleRun::Failed { .. } => None,
                             };
                             AlertRuleEvaluationResponse::from((rule, run, delivery))
                         }
                     }))
                     .await;
-                    let fires = record_occurrences(&state, rule, occurrences).await;
+                    let fires = record_occurrences(&state, rule, fires).await;
                     alert_action::apply_alert_actions(&state, &actions, fires, now).await;
                     responses
                 }
@@ -386,7 +394,6 @@ fn normalise_labels(
     Ok(normalised)
 }
 
-#[allow(clippy::expect_used)]
 async fn evaluate_rule(
     state: &AppState,
     rule: &RuleDefinition,
@@ -424,19 +431,8 @@ async fn evaluate_rule(
         Err(error) => {
             let error = format_error_report(&error);
             logger::error!(tag = "evaluator_rule_error", rule_id = %rule.id, error = %error, "Rule evaluation failed");
-            let destination = rule
-                .config
-                .thresholds
-                .error_destination()
-                .expect("validated alert rule must have a threshold");
-            let notification = chat::create_notification(
-                rule,
-                now,
-                chat::ChatBody::RuleError {
-                    error: &error,
-                    destination,
-                },
-            );
+            let notification =
+                chat::create_notification(rule, now, chat::ChatBody::RuleError { error: &error });
             vec![RuleRun::Failed {
                 error,
                 notification,
@@ -449,16 +445,17 @@ fn build_alert_occurrences(
     rule: &RuleDefinition,
     runs: &[RuleRun],
     now: PrimitiveDateTime,
-) -> Vec<(AlertOccurrence, Notification)> {
+) -> Vec<alert_action::AlertFire> {
     runs.iter()
         .filter_map(|run| match run {
             RuleRun::Evaluated {
-                level: _,
+                level,
                 labels: _,
                 breach: Some(breach),
                 notification: Some(notification),
-            } => Some((
-                AlertOccurrence {
+            } => Some(alert_action::AlertFire {
+                level: *level,
+                occurrence: AlertOccurrence {
                     id: generate_time_ordered_id("occ"),
                     rule_id: rule.id.clone(),
                     occurrence_data: AlertOccurrenceData::V1(AlertOccurrenceDataV1 {
@@ -473,10 +470,10 @@ fn build_alert_occurrences(
                     }),
                     created_at: now,
                     last_modified_at: now,
-                    labels: breach.labels.clone(),
                 },
-                notification.clone(),
-            )),
+                labels: breach.labels.clone(),
+                notification: notification.clone(),
+            }),
             _ => None,
         })
         .collect()
@@ -485,12 +482,16 @@ fn build_alert_occurrences(
 async fn record_occurrences(
     state: &AppState,
     rule: &RuleDefinition,
-    occurrences: Vec<(AlertOccurrence, Notification)>,
-) -> Vec<(AlertOccurrence, Notification)> {
-    let mut recorded = Vec::with_capacity(occurrences.len());
-    for (occurrence, notification) in occurrences {
-        match state.store.insert_alert_occurrence(occurrence).await {
-            Ok(occurrence) => recorded.push((occurrence, notification)),
+    fires: Vec<alert_action::AlertFire>,
+) -> Vec<alert_action::AlertFire> {
+    let mut recorded = Vec::with_capacity(fires.len());
+    for fire in fires {
+        match state
+            .store
+            .insert_alert_occurrence(fire.occurrence, fire.labels.clone())
+            .await
+        {
+            Ok(occurrence) => recorded.push(alert_action::AlertFire { occurrence, ..fire }),
             Err(error) => {
                 logger::error!(tag = "evaluator_record_failed", rule_id = %rule.id, error = ?error, "Failed to record alert occurrence")
             }
@@ -565,16 +566,29 @@ fn evaluate_series(
     })
 }
 
-async fn deliver_notification(state: AppState, notification: &Notification) -> Delivery {
+async fn deliver_notification(
+    state: AppState,
+    destination: &str,
+    notification: &Notification,
+) -> Delivery {
     match notifier::notify_chat(
         state,
-        &notification.destination,
-        build_chat_notify_request(notification, None),
+        destination,
+        ChatNotifyRequest {
+            text: Secret::new(notification.message.clone()),
+            reply_to: None,
+            alert: Some(ChatAlert {
+                state: AlertState::Firing,
+                severity: notification.severity,
+                title: Secret::new(notification.title.clone()),
+                region: Some(notification.region.clone()),
+            }),
+        },
     )
     .await
     {
         Ok(Outcome::Delivered(receipt)) => {
-            logger::info!(tag = "evaluator_notification", heading = %notification.heading, destination = %notification.destination, message_id = ?receipt.message_id, "Evaluator notification delivered");
+            logger::info!(tag = "evaluator_notification", heading = %notification.heading, destination = %destination, message_id = ?receipt.message_id, "Evaluator notification delivered");
             Delivery {
                 delivered: true,
                 error: None,
@@ -582,7 +596,7 @@ async fn deliver_notification(state: AppState, notification: &Notification) -> D
         }
         Ok(Outcome::Refused(refusal)) => {
             let error = format!("chat destination refused notification: {}", refusal.code);
-            logger::error!(tag = "evaluator_notification", heading = %notification.heading, destination = %notification.destination, error = %error, "Evaluator notification refused");
+            logger::error!(tag = "evaluator_notification", heading = %notification.heading, destination = %destination, error = %error, "Evaluator notification refused");
             Delivery {
                 delivered: false,
                 error: Some(error),
@@ -590,28 +604,12 @@ async fn deliver_notification(state: AppState, notification: &Notification) -> D
         }
         Err(error) => {
             let error = format_error_report(&error);
-            logger::error!(tag = "evaluator_notification", heading = %notification.heading, destination = %notification.destination, error = %error, "Evaluator notification failed");
+            logger::error!(tag = "evaluator_notification", heading = %notification.heading, destination = %destination, error = %error, "Evaluator notification failed");
             Delivery {
                 delivered: false,
                 error: Some(error),
             }
         }
-    }
-}
-
-fn build_chat_notify_request(
-    notification: &Notification,
-    reply_to: Option<String>,
-) -> ChatNotifyRequest {
-    ChatNotifyRequest {
-        text: Secret::new(notification.message.clone()),
-        reply_to,
-        alert: Some(ChatAlert {
-            state: AlertState::Firing,
-            severity: notification.severity,
-            title: Secret::new(notification.title.clone()),
-            region: Some(notification.region.clone()),
-        }),
     }
 }
 

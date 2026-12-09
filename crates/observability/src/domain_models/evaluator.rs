@@ -50,7 +50,6 @@ impl From<Severity> for AlertEvaluationLevel {
 #[derive(Clone)]
 pub struct Notification {
     pub heading: String,
-    pub destination: String,
     pub title: String,
     pub severity: AlertSeverity,
     pub region: String,

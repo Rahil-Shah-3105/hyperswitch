@@ -7,6 +7,11 @@ use storage::AlertActionConfigData;
 pub use storage::AlertActionStatus;
 use time::PrimitiveDateTime;
 
+#[derive(Clone, Debug, Default)]
+pub struct AlertActionListParams {
+    pub rule_id: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlertAction {
     pub id: String,
@@ -46,6 +51,18 @@ impl From<storage::AlertAction> for AlertAction {
             priority: row.priority,
             created_by: row.created_by,
             created_at: row.created_at,
+        }
+    }
+}
+
+impl From<api_models::observability::alert_action::AlertActionListConstraints>
+    for AlertActionListParams
+{
+    fn from(
+        constraints: api_models::observability::alert_action::AlertActionListConstraints,
+    ) -> Self {
+        Self {
+            rule_id: constraints.rule_id,
         }
     }
 }

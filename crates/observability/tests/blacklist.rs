@@ -676,6 +676,7 @@ impl observability::db::alert_occurrence::AlertOccurrenceInterface for MemorySto
     async fn insert_alert_occurrence(
         &self,
         occurrence: observability::domain_models::alert_occurrence::AlertOccurrence,
+        _labels: std::collections::BTreeMap<String, String>,
     ) -> StorageResult<observability::domain_models::alert_occurrence::AlertOccurrence> {
         Ok(occurrence)
     }
@@ -695,6 +696,15 @@ impl observability::db::alert_occurrence::AlertOccurrenceInterface for MemorySto
         _limit: u16,
     ) -> StorageResult<observability::domain_models::alert_occurrence::AlertOccurrencePage> {
         Err(report!(DatabaseError::Others))
+    }
+
+    async fn find_previous_alert_occurrence_id_by_rule_id_labels_optional(
+        &self,
+        _rule_id: String,
+        _occurrence_id: String,
+        _labels: Vec<(String, String)>,
+    ) -> StorageResult<Option<String>> {
+        Ok(None)
     }
 }
 
@@ -721,7 +731,10 @@ impl observability::db::alert_action::AlertActionInterface for MemoryStore {
         Err(report!(DatabaseError::Others))
     }
 
-    async fn list_alert_actions(&self) -> StorageResult<Vec<alert_action::AlertAction>> {
+    async fn list_alert_actions(
+        &self,
+        _params: alert_action::AlertActionListParams,
+    ) -> StorageResult<Vec<alert_action::AlertAction>> {
         Err(report!(DatabaseError::Others))
     }
 
@@ -737,15 +750,6 @@ impl observability::db::alert_action::AlertActionInterface for MemoryStore {
         _occurrence_id: String,
         _action_id: String,
     ) -> StorageResult<Option<alert_action::AlertActionData>> {
-        Err(report!(DatabaseError::Others))
-    }
-
-    async fn find_previous_alert_occurrence_id_by_rule_id_labels_optional(
-        &self,
-        _rule_id: String,
-        _occurrence_id: String,
-        _labels: Vec<(String, String)>,
-    ) -> StorageResult<Option<String>> {
         Err(report!(DatabaseError::Others))
     }
 }

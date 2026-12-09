@@ -1050,7 +1050,7 @@ fn only_due_active_rules_run_and_each_moves_to_its_next_minute() {
         assert_eq!(response["rules"].as_array().unwrap().len(), 1);
         assert_eq!(response["rules"][0]["id"], "due-rule");
         assert_eq!(response["rules"][0]["level"], "critical");
-        assert_eq!(response["rules"][0]["delivered"], true);
+        assert!(response["rules"][0].get("delivered").is_none());
         assert_eq!(*queried.lock().unwrap(), ["due"]);
         let message = messages.lock().unwrap()[0].clone();
         assert!(message.starts_with("Severity: `CRITICAL`\n"), "{message}");
@@ -1179,6 +1179,7 @@ impl observability::db::alert_occurrence::AlertOccurrenceInterface for MemorySto
     async fn insert_alert_occurrence(
         &self,
         occurrence: observability::domain_models::alert_occurrence::AlertOccurrence,
+        _labels: std::collections::BTreeMap<String, String>,
     ) -> StorageResult<observability::domain_models::alert_occurrence::AlertOccurrence> {
         Ok(occurrence)
     }
@@ -1198,6 +1199,15 @@ impl observability::db::alert_occurrence::AlertOccurrenceInterface for MemorySto
         _limit: u16,
     ) -> StorageResult<observability::domain_models::alert_occurrence::AlertOccurrencePage> {
         Err(report!(DatabaseError::Others))
+    }
+
+    async fn find_previous_alert_occurrence_id_by_rule_id_labels_optional(
+        &self,
+        _rule_id: String,
+        _occurrence_id: String,
+        _labels: Vec<(String, String)>,
+    ) -> StorageResult<Option<String>> {
+        Ok(None)
     }
 }
 
@@ -1226,8 +1236,36 @@ impl observability::db::alert_action::AlertActionInterface for MemoryStore {
 
     async fn list_alert_actions(
         &self,
+        params: observability::domain_models::alert_action::AlertActionListParams,
     ) -> StorageResult<Vec<observability::domain_models::alert_action::AlertAction>> {
-        Err(report!(DatabaseError::Others))
+        use observability::domain_models::alert_action::{
+            AlertAction, AlertActionConfig, AlertActionStatus, NotificationConfig,
+        };
+        Ok(self
+            .rules
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|rule| {
+                params
+                    .rule_id
+                    .as_ref()
+                    .is_none_or(|rule_id| rule_id == &rule.id)
+            })
+            .map(|rule| AlertAction {
+                id: format!("act_{}", rule.id),
+                version: 1,
+                rule_id: rule.id.clone(),
+                config: AlertActionConfig::Notification(NotificationConfig {
+                    destination: DESTINATION.to_owned(),
+                    severities: vec![common_types::alert_rules::Severity::Critical],
+                }),
+                status: AlertActionStatus::Active,
+                priority: 1,
+                created_by: "tester".to_owned(),
+                created_at: STORED_AT,
+            })
+            .collect())
     }
 
     async fn insert_alert_action_data(
@@ -1242,15 +1280,6 @@ impl observability::db::alert_action::AlertActionInterface for MemoryStore {
         _occurrence_id: String,
         _action_id: String,
     ) -> StorageResult<Option<observability::domain_models::alert_action::AlertActionData>> {
-        Err(report!(DatabaseError::Others))
-    }
-
-    async fn find_previous_alert_occurrence_id_by_rule_id_labels_optional(
-        &self,
-        _rule_id: String,
-        _occurrence_id: String,
-        _labels: Vec<(String, String)>,
-    ) -> StorageResult<Option<String>> {
         Err(report!(DatabaseError::Others))
     }
 }

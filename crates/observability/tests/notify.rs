@@ -566,7 +566,7 @@ fn evaluator_uses_complete_windows_and_rejects_invalid_time_ranges() {
 }
 
 #[test]
-fn repeated_current_breach_sends_alarm_on_every_notify() {
+fn repeated_current_breach_reports_the_alarm_on_every_notify() {
     EVALUATOR_RUNTIME.block_on(async {
         let (base_url, _, _) = metric_server(
             2,
@@ -590,13 +590,13 @@ fn repeated_current_breach_sends_alarm_on_every_notify() {
             let body = serde_json::to_value(response).unwrap();
             assert_eq!(body["rules"][0]["status"], "evaluated");
             assert_eq!(body["rules"][0]["level"], "critical");
-            assert_eq!(body["rules"][0]["delivered"], true);
+            assert!(body["rules"][0].get("delivered").is_none());
             assert!(body["rules"][0]["message"]
                 .as_str()
                 .unwrap()
                 .starts_with("Severity: `CRITICAL`\n"));
         }
-        assert_eq!(calls["oncall"].lock().unwrap().len(), 2);
+        assert!(calls["oncall"].lock().unwrap().is_empty());
     });
 }
 
@@ -656,7 +656,7 @@ fn evaluator_overlaps_requests_and_preserves_rule_order_after_reverse_completion
 }
 
 #[test]
-fn provider_failure_does_not_cancel_later_breach_and_both_notifications_are_attempted() {
+fn provider_failure_does_not_cancel_later_breach_and_rule_destinations_are_not_notified() {
     EVALUATOR_RUNTIME.block_on(async {
         let (base_url, mut events, _) = metric_server(
             2,
@@ -715,7 +715,7 @@ fn provider_failure_does_not_cancel_later_breach_and_both_notifications_are_atte
         assert!(error_message.contains("Metric: `fails`\n"));
         assert!(error_message.contains("data source request failed"));
         assert!(error_message.ends_with("Definition: `failed-rule`\n"));
-        assert_eq!(body["rules"][0]["delivered"], true);
+        assert!(body["rules"][0].get("delivered").is_none());
         assert_eq!(body["rules"][1]["id"], "breach-rule");
         assert_eq!(body["rules"][1]["status"], "evaluated");
         assert_eq!(body["rules"][1]["level"], "critical");
@@ -756,9 +756,7 @@ fn provider_failure_does_not_cancel_later_breach_and_both_notifications_are_atte
         assert_eq!(alarm_message.matches("SELECTED / BREACHING").count(), 1);
         assert!(alarm_message.contains("Error:\nNone\n"));
         assert!(alarm_message.ends_with("Definition: `breach-rule`\n"));
-        assert_eq!(calls["critical-errors"].lock().unwrap().len(), 1);
-        assert!(calls["info-errors"].lock().unwrap().is_empty());
-        assert_eq!(calls["alarm"].lock().unwrap().len(), 1);
+        assert!(calls.values().all(|calls| calls.lock().unwrap().is_empty()));
     });
 }
 
@@ -837,7 +835,7 @@ fn no_data_and_normal_are_silent_and_keep_the_exact_wire_shape() {
 }
 
 #[test]
-fn refused_failed_and_successful_deliveries_are_isolated_and_ordered() {
+fn breaches_are_not_sent_to_rule_destinations() {
     EVALUATOR_RUNTIME.block_on(async {
         let (base_url, _, _) = metric_server(
             3,
@@ -871,24 +869,14 @@ fn refused_failed_and_successful_deliveries_are_isolated_and_ordered() {
         )
         .unwrap();
         assert_eq!(body["rules"][0]["id"], "refused-rule");
-        assert_eq!(body["rules"][0]["status"], "evaluated");
-        assert_eq!(body["rules"][0]["delivered"], false);
-        assert!(body["rules"][0]["delivery_error"]
-            .as_str()
-            .unwrap()
-            .contains("refused"));
         assert_eq!(body["rules"][1]["id"], "failed-rule");
-        assert_eq!(body["rules"][1]["status"], "evaluated");
-        assert_eq!(body["rules"][1]["delivered"], false);
-        assert!(body["rules"][1]["delivery_error"]
-            .as_str()
-            .unwrap()
-            .contains("could not be reached"));
         assert_eq!(body["rules"][2]["id"], "delivered-rule");
-        assert_eq!(body["rules"][2]["status"], "evaluated");
-        assert_eq!(body["rules"][2]["delivered"], true);
-        assert!(body["rules"][2].get("delivery_error").is_none());
-        assert!(calls.values().all(|calls| calls.lock().unwrap().len() == 1));
+        assert!(body["rules"].as_array().unwrap().iter().all(|rule| {
+            rule["status"] == "evaluated"
+                && rule.get("delivered").is_none()
+                && rule.get("delivery_error").is_none()
+        }));
+        assert!(calls.values().all(|calls| calls.lock().unwrap().is_empty()));
     });
 }
 
@@ -944,7 +932,7 @@ fn loki_notify_route_evaluates_only_loki_rules_and_sends_the_application_alert()
         assert_eq!(body["rules"].as_array().unwrap().len(), 1);
         assert_eq!(body["rules"][0]["id"], "loki-rule");
         assert_eq!(body["rules"][0]["level"], "critical");
-        assert_eq!(body["rules"][0]["delivered"], true);
+        assert!(body["rules"][0].get("delivered").is_none());
         let message = body["rules"][0]["message"].as_str().unwrap();
         assert!(message.starts_with("Severity: `CRITICAL`\n"));
         assert!(message.contains("Description:\nRouter logged errors\n"));
@@ -977,7 +965,7 @@ fn loki_notify_route_evaluates_only_loki_rules_and_sends_the_application_alert()
                     .unwrap(),
             60_000
         );
-        assert_eq!(calls["oncall"].lock().unwrap().len(), 1);
+        assert!(calls["oncall"].lock().unwrap().is_empty());
     });
 }
 
@@ -1044,12 +1032,11 @@ fn loki_each_series_is_its_own_instance_and_only_breaching_instances_alert() {
                 .collect::<Vec<_>>(),
             [
                 ("router-5xx", "PaymentsCreate", "normal", None),
-                ("router-5xx", "PaymentsConfirm", "warning", Some(true)),
-                ("router-5xx", "Refunds", "critical", Some(true)),
+                ("router-5xx", "PaymentsConfirm", "warning", None),
+                ("router-5xx", "Refunds", "critical", None),
             ]
         );
-        let sent = calls["oncall"].lock().unwrap();
-        assert_eq!(sent.len(), 2);
+        assert!(calls["oncall"].lock().unwrap().is_empty());
         assert!(rules.iter().skip(1).all(|rule| rule["message"]
             .as_str()
             .unwrap()
@@ -1116,8 +1103,8 @@ fn cloudwatch_notify_route_enforces_auth_verbs_and_legacy_removal_with_a_real_ru
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["rules"][0]["status"], "evaluated");
-        assert_eq!(body["rules"][0]["delivered"], true);
-        assert_eq!(calls["oncall"].lock().unwrap().len(), 1);
+        assert!(body["rules"][0].get("delivered").is_none());
+        assert!(calls["oncall"].lock().unwrap().is_empty());
     });
 }
 

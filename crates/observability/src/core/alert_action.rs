@@ -2,12 +2,11 @@ use std::collections::BTreeSet;
 
 use api_models::observability::alert_action as api;
 use common_utils::{date_time, fp_utils::when, generate_time_ordered_id};
-use diesel_models::errors::DatabaseError;
-use error_stack::{report, Report, ResultExt};
+use error_stack::{report, ResultExt};
 
 use crate::{
-    domain_models::alert_action::{AlertAction, AlertActionConfig, AlertActionStatus},
-    errors::{ObservabilityApiResult, ObservabilityError},
+    domain_models::alert_action::{AlertAction, AlertActionListParams, AlertActionStatus},
+    errors::{ObservabilityApiResult, ObservabilityError, StorageErrorExt},
     state::AppState,
 };
 
@@ -16,7 +15,6 @@ pub async fn create_alert_action(
     user_id: String,
     request: api::AlertActionCreateRequest,
 ) -> ObservabilityApiResult<api::AlertActionResponse> {
-    validate_destination(&state, &request.config)?;
     let priority = match request.priority {
         Some(priority) => priority,
         None => list_rule_actions(&state, &request.rule_id)
@@ -37,16 +35,17 @@ pub async fn create_alert_action(
             created_at: date_time::now(),
         })
         .await
-        .map_err(version_conflict_or_internal)?;
+        .change_context(ObservabilityError::InternalServerError)?;
     Ok(action.into())
 }
 
 pub async fn list_alert_actions(
     state: AppState,
+    constraints: api::AlertActionListConstraints,
 ) -> ObservabilityApiResult<api::AlertActionListResponse> {
     let actions = state
         .store
-        .list_alert_actions()
+        .list_alert_actions(constraints.into())
         .await
         .change_context(ObservabilityError::InternalServerError)
         .attach_printable("Failed to list alert actions")?;
@@ -59,7 +58,13 @@ pub async fn retrieve_alert_action(
     state: AppState,
     action_id: String,
 ) -> ObservabilityApiResult<api::AlertActionResponse> {
-    Ok(find_alert_action_by_id(&state, action_id).await?.into())
+    let action = state
+        .store
+        .find_alert_action_by_id(action_id.clone())
+        .await
+        .to_not_found_response(ObservabilityError::AlertActionNotFound)
+        .attach_printable_lazy(|| format!("Failed to find alert action {action_id}"))?;
+    Ok(action.into())
 }
 
 pub async fn update_alert_action(
@@ -68,32 +73,27 @@ pub async fn update_alert_action(
     action_id: String,
     request: api::AlertActionUpdateRequest,
 ) -> ObservabilityApiResult<api::AlertActionResponse> {
-    let current = find_alert_action_by_id(&state, action_id).await?;
-    validate_destination(&state, &request.config)?;
-    let same_kind = match (&current.config, &request.config) {
-        (AlertActionConfig::Notification(current), AlertActionConfig::Notification(config)) => {
-            current.destination == config.destination
-        }
-        (AlertActionConfig::Silence(_), AlertActionConfig::Silence(_))
-        | (AlertActionConfig::Grouping(_), AlertActionConfig::Grouping(_)) => true,
-        _ => false,
-    };
-    when(!same_kind, || {
-        Err(report!(ObservabilityError::InvalidDataValue {
-            field_name: "type"
-        }))
-    })?;
+    let current = state
+        .store
+        .find_alert_action_by_id(action_id.clone())
+        .await
+        .to_not_found_response(ObservabilityError::AlertActionNotFound)
+        .attach_printable_lazy(|| format!("Failed to find alert action {action_id}"))?;
+    let version = request.version.saturating_add(1);
     let action = state
         .store
         .insert_alert_action(AlertAction {
-            version: request.version.saturating_add(1),
+            version,
             config: request.config,
             created_by: user_id,
             created_at: date_time::now(),
             ..current
         })
         .await
-        .map_err(version_conflict_or_internal)?;
+        .to_duplicate_response(ObservabilityError::AlertActionVersionConflict)
+        .attach_printable_lazy(|| {
+            format!("Failed to insert alert action {action_id} version {version}")
+        })?;
     Ok(action.into())
 }
 
@@ -103,25 +103,34 @@ pub async fn deactivate_alert_action(
     action_id: String,
     request: api::AlertActionDeactivateRequest,
 ) -> ObservabilityApiResult<api::AlertActionResponse> {
-    let current = find_alert_action_by_id(&state, action_id).await?;
+    let current = state
+        .store
+        .find_alert_action_by_id(action_id.clone())
+        .await
+        .to_not_found_response(ObservabilityError::AlertActionNotFound)
+        .attach_printable_lazy(|| format!("Failed to find alert action {action_id}"))?;
+    let version = request.version.saturating_add(1);
     let action = state
         .store
         .insert_alert_action(AlertAction {
-            version: request.version.saturating_add(1),
+            version,
             status: AlertActionStatus::Inactive,
             created_by: user_id,
             created_at: date_time::now(),
             ..current
         })
         .await
-        .map_err(version_conflict_or_internal)?;
+        .to_duplicate_response(ObservabilityError::AlertActionVersionConflict)
+        .attach_printable_lazy(|| {
+            format!("Failed to insert alert action {action_id} version {version}")
+        })?;
     Ok(action.into())
 }
 
 pub async fn reorder_alert_actions(
     state: AppState,
     request: api::AlertActionReorderRequest,
-) -> ObservabilityApiResult<api::AlertActionListResponse> {
+) -> ObservabilityApiResult<()> {
     let active = list_rule_actions(&state, &request.rule_id).await?;
     let requested: BTreeSet<&String> = request.action_ids.iter().collect();
     when(
@@ -148,70 +157,24 @@ pub async fn reorder_alert_actions(
         .await
         .change_context(ObservabilityError::InternalServerError)
         .attach_printable("Failed to update alert action priorities")?;
-    Ok(api::AlertActionListResponse {
-        items: list_rule_actions(&state, &request.rule_id)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect(),
-    })
+    Ok(())
 }
 
-async fn find_alert_action_by_id(
-    state: &AppState,
-    id: String,
-) -> ObservabilityApiResult<AlertAction> {
-    state
-        .store
-        .find_alert_action_by_id(id)
-        .await
-        .map_err(|error| {
-            let not_found = matches!(error.current_context(), DatabaseError::NotFound);
-            error.change_context(if not_found {
-                ObservabilityError::AlertActionNotFound
-            } else {
-                ObservabilityError::InternalServerError
-            })
-        })
-}
-
-async fn list_rule_actions(
+pub(crate) async fn list_rule_actions(
     state: &AppState,
     rule_id: &str,
 ) -> ObservabilityApiResult<Vec<AlertAction>> {
     let mut actions: Vec<AlertAction> = state
         .store
-        .list_alert_actions()
+        .list_alert_actions(AlertActionListParams {
+            rule_id: Some(rule_id.to_owned()),
+        })
         .await
         .change_context(ObservabilityError::InternalServerError)
         .attach_printable("Failed to list alert actions")?
         .into_iter()
-        .filter(|action| action.rule_id == rule_id && action.status == AlertActionStatus::Active)
+        .filter(|action| action.status == AlertActionStatus::Active)
         .collect();
     actions.sort_by_key(|action| action.priority);
     Ok(actions)
-}
-
-fn version_conflict_or_internal(error: Report<DatabaseError>) -> Report<ObservabilityError> {
-    let conflict = matches!(error.current_context(), DatabaseError::UniqueViolation);
-    error.change_context(if conflict {
-        ObservabilityError::AlertActionVersionConflict
-    } else {
-        ObservabilityError::InternalServerError
-    })
-}
-
-fn validate_destination(
-    state: &AppState,
-    config: &AlertActionConfig,
-) -> ObservabilityApiResult<()> {
-    when(
-        matches!(config, AlertActionConfig::Notification(notification)
-            if !state.conf.chat.get_inner().destinations.contains_key(&notification.destination)),
-        || {
-            Err(report!(ObservabilityError::InvalidDataValue {
-                field_name: "destination"
-            }))
-        },
-    )
 }
