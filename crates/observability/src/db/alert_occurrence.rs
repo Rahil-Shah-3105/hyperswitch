@@ -1,5 +1,3 @@
-//! Storage operations for recorded alert fires.
-
 use std::collections::BTreeMap;
 
 use diesel_models::{
