@@ -3,8 +3,8 @@
 The observability plane for Hyperswitch.
 
 `observability` delivers caller-supplied alerts through the
-[`notifier`](src/domain/notifier.rs) and evaluates config-sourced CloudWatch metrics through
-Grafana. The evaluator compares an actual current sample with configured thresholds and uses
+[`notifier`](src/domain/notifier.rs) and evaluates CloudWatch metric rules, kept in config or in
+the database, through Grafana. The evaluator compares an actual current sample with configured thresholds and uses
 the existing notifier to send to the selected threshold's destination. It does not maintain an
 alert lifecycle or infer recovery.
 
@@ -50,7 +50,10 @@ than on the first request.
 
 ## Authentication
 
-Alert routes are guarded by an internal API key supplied in the `X-Internal-Api-Key` header.
+Alert routes are guarded by an internal API key supplied in the `X-Internal-Api-Key` header,
+except the rule routes (`/alerts/rules`), which the dashboard calls: they take the user's JWT as
+`Authorization: Bearer <JWT>` and ask Router whether it holds `MerchantAlertRead` (to read) or
+`MerchantAlertWrite` (to change), the permissions of the `AlertsView` and `AlertsManage` groups.
 The separate `/monitoring/grafana/auth` route has no service key: it requires a Router-validated
 Control Center token and returns only a Grafana login. It is deliberately permitted to be exposed
 publicly; its request body and Router response must never be logged or cached.
@@ -80,7 +83,7 @@ channel and the destination, the body carries only content. Channel ids, recipie
 credentials live in configuration, so a caller cannot address a channel that was not set up for it
 and no credential travels on the wire.
 
-Delivery, metric evaluation and monitoring endpoints:
+Delivery, metric evaluation, alert rule and monitoring endpoints:
 
 | Method | Path | Auth |
 |---|---|---|
@@ -90,6 +93,10 @@ Delivery, metric evaluation and monitoring endpoints:
 | `POST` | `/alerts/email/notify/{destination}` | `X-Internal-Api-Key` |
 | `GET` | `/alerts/grafana/cloudwatch/evaluate` | `X-Internal-Api-Key`; never sends |
 | `POST` | `/alerts/grafana/cloudwatch/notify` | `X-Internal-Api-Key`; evaluates and delivers |
+| `GET`, `POST` | `/alerts/rules` | Router-validated Bearer JWT: `MerchantAlertRead` for `GET`, `MerchantAlertWrite` otherwise |
+| `GET`, `PUT`, `DELETE` | `/alerts/rules/{id}` | Router-validated Bearer JWT: `MerchantAlertRead` for `GET`, `MerchantAlertWrite` otherwise |
+| `GET` | `/alerts/grafana/loki/evaluate` | `X-Internal-Api-Key`; never sends |
+| `POST` | `/alerts/grafana/loki/notify` | `X-Internal-Api-Key`; evaluates and delivers |
 | `GET` | `/health` | none — liveness |
 | `POST` | `/monitoring/grafana/auth` | Router-validated Control Center token in JSON body |
 | `POST` | `/monitoring/grafana/session/{id}` | Router-validated Bearer token in Authorization header |
@@ -176,7 +183,7 @@ only; sending it to the email route is a `400`, not a silently dropped field, be
 notice that quietly loses its link to the alert it clears is a bug nobody notices.
 
 **Generic delivery routes do not render.** `text`, `subject` and `body` are delivered exactly as
-they arrive, so the caller owns markup and escaping. The config-sourced evaluator separately
+they arrive, so the caller owns markup and escaping. The evaluator separately
 renders `ChatBody::Alarm` and `ChatBody::RuleError` through one renderer and one asset,
 `services/chat/assets/alert.txt`, using `format!(include_str!(...), named_variables...)`.
 Values are passed as supplied, without custom escaping or a separate template engine.
@@ -278,7 +285,8 @@ unverified sender all arrive as one variant — so email only ever reports `deli
 ## Grafana gateway authorization
 
 Configure `[router] base_url` (or `OBSERVABILITY__ROUTER__BASE_URL`) with the Router origin
-or public API base URL, such as `https://app.hyperswitch.io/api/`, to enable monitoring authorization.
+or public API base URL, such as `https://app.hyperswitch.io/api/`, to enable monitoring and alert
+rule authorization.
 The configured path is preserved; a trailing slash is optional. Public edge routing can supply
 Router's required tenant header without forwarding a caller-provided tenant header from OP.
 When Router is configured, `[router] tenant_id` is required. Set it to the Router's tenant,
@@ -287,9 +295,10 @@ The settings loader passes this value to the Router client, which sends it as `x
 on every Router request, including internal cluster calls. A missing tenant ID fails settings
 loading. Invalid HTTP header values prevent the Router client from starting.
 Incoming tenant headers are never forwarded.
-Router configuration is optional: alert-only deployments can omit it; valid monitoring requests
-then fail closed with 503.
-A v2 build rejects a configured Router integration and does not register monitoring routes.
+Router configuration is optional for deployments that use neither monitoring nor the alert rule
+APIs; without it, monitoring and alert rule requests fail closed with 503.
+A v2 build rejects a configured Router integration and does not register monitoring routes; its
+alert rule routes are registered but always answer 503.
 For rollback, remove public gateway routing or remove Router configuration and restart.
 Verify cross-namespace connectivity and the exact Control Center host's `grafana_token` cookie
 in sandbox before enabling Grafana traffic.
@@ -388,27 +397,34 @@ proxies. Verify the public Router host is allowed by the proxy before deployment
 No upstream error body is retained or logged. The client does not independently decode or validate
 the JWT.
 
-## Config-sourced metric alerts
+## Metric alerts
 
 `[alert]` defaults to empty settings: omitting it means no metric requests or notifications.
 When rules are configured, provide Grafana connection settings, a metric-source-to-UID registry
-and `rules` as a JSON string. See `config/observability.toml`; environment overrides use the
+and `rules` as a JSON string, or keep the rules in the database instead (see
+[Rules from the database](#rules-from-the-database)). See `config/observability.toml`; environment overrides use the
 `OBSERVABILITY__ALERT__` prefix. Each datasource value contains only `uid`; its map key identifies
 the metric source. Each threshold's `destination` is an existing chat notifier ID, not a channel ID
-or a second severity mapping. Invalid rule structure or destinations fail startup; CloudWatch
-query errors are reported per rule when evaluated.
+or a second severity mapping. Invalid rule structure or destinations fail startup; query
+errors are reported per rule when evaluated.
 
 - `POST /alerts/grafana/cloudwatch/notify` evaluates and delivers;
   `GET /alerts/grafana/cloudwatch/evaluate` never sends.
-  Both require the existing `X-Internal-Api-Key` authentication.
-- Alerts use simple text containing the rule, metric/value, threshold, severity, evaluation time and period. ALARM messages also include the UTC query range and actual returned timestamp/value datapoints in chronological order. Exactly one point is marked `SELECTED / BREACHING`; all other returned points are `CONTEXT / NOT EVALUATED` and do not affect the result. RULE ERROR messages mark the range and datapoints unavailable rather than inventing values or missing slots.
+  `POST /alerts/grafana/loki/notify` and `GET /alerts/grafana/loki/evaluate` do the same for
+  `grafana_loki` rules. Each route evaluates only its own datasource's rules.
+  All require the existing `X-Internal-Api-Key` authentication.
+- CloudWatch alerts use simple text containing the rule, metric/value, threshold, severity, evaluation time and period. ALARM messages also include the UTC query range and actual returned timestamp/value datapoints in chronological order. Exactly one point is marked `SELECTED / BREACHING`; all other returned points are `CONTEXT / NOT EVALUATED` and do not affect the result. RULE ERROR messages mark the range and datapoints unavailable rather than inventing values or missing slots.
+  Loki messages use a similar layout with the rule context and the alert instance's labels in place
+  of the metric details; the LogQL query is not included.
   Banner colors, attachment blocks and decorative templates are deferred.
-- Each rule compares its configured statistic's newest complete sample within a five-minute window.
-  A longer metric period uses one complete period. Critical takes priority over warning, then info.
+- Each CloudWatch rule compares its configured statistic's newest complete sample within a
+  five-minute window. A longer metric period uses one complete period. Critical takes priority over
+  warning, then info.
   Every breached evaluation sends ALARM, including repeated evaluations of the same breach.
-- Successful empty/all-null windows report `level: "nodata"` without sending; actual query/auth/
-  timeout/response failures report an error and send RULE ERROR to that rule's highest-priority
-  configured threshold destination. Delivery failures remain in the report; later rules continue.
+- Successful empty/all-null windows report `level: "nodata"` without sending (Loki counts them as 0,
+  see below); actual query/auth/timeout/response failures report an error and send RULE ERROR to
+  that rule's highest-priority configured threshold destination. Delivery failures remain in the
+  report; later rules continue.
 - There is no stored lifecycle, previous-window recomputation, M-of-N, missing-slot filling or
   automatic RESOLVED. The five-minute lookback is not a consecutive-missing timer or a promise
   to deliver every transient breach between polls.
@@ -416,10 +432,11 @@ query errors are reported per rule when evaluated.
   periods through the one starting 10:05, ending 10:06; it does not wait a further 180 seconds after
   that period completes. Message times use the captured shared UTC clock and display as
   the native datetime representation followed by `UTC` (including fractional seconds when present).
-- Notifications retain the original multiline text layout: severity/state/time, description,
-  metric details, per-line dimensions, condition, latest value and definition ID. State is the
-  current `ALARM`, not a fabricated transition; evaluation is one actual datapoint. Missing data
-  is `NoData` with no notification, and the removed classification field is not rendered.
+- CloudWatch notifications retain the original multiline text layout: severity/state/time,
+  description, metric details, per-line dimensions, condition, latest value and definition ID.
+  State is the current `ALARM`, not a fabricated transition; evaluation is one actual datapoint.
+  Missing data is `NoData` with no notification, and the removed classification field is not
+  rendered.
 
 Rule JSON is unversioned and uses `datasource: "grafana_cloudwatch"`. Remove the old version,
 classification, evaluation-period/datapoint/missing-slot fields and global `[evaluator.destinations]`.
@@ -428,19 +445,131 @@ variables to `[alert]` and `OBSERVABILITY__ALERT__`; remove the redundant `provi
 fields from registry values. No legacy configuration aliases are provided.
 The Grafana plugin wire type remains `cloudwatch`. Update the infrastructure CronJob URL from
 `/alerts/cloudwatch/notify` to `/alerts/grafana/cloudwatch/notify` in coordination with service rollout;
-there is no old-route alias. Separate JSONB table consumers need their own storage conversion
-before integration. This evaluator adds no database migration or persisted evaluation state.
+there is no old-route alias. Rules kept in the database use their own versioned JSON, which converts
+to this shape (below). No evaluation state is persisted.
 
-An external scheduler must call the notify endpoint every minute; the server has no built-in
-polling loop. GET is dry-run only. HTTP 200 does not prove delivery: inspect each rule's status,
-level, delivery result and error fields. Rules run concurrently, responses retain configured order,
-and one rule's query or delivery failure does not cancel independent rules.
+### Loki application alerts
+
+A `grafana_loki` rule holds the `region` named in its alert heading, a LogQL metric `expr`, its bucket `period` in seconds, optional
+`end_offset_seconds` (default 60) and optional `context` lines shown in the message (for example
+`Service`, `Flow`, `Route`, `Error code`). Each run sends one Grafana instant query at the end of
+the newest complete period, so write the range selector to match `period`, for example
+`sum(count_over_time({app="router"} |= "error" [1m]))` with `period: 60`. With the default offset a
+run at 10:34:20 queries the minute 10:33 to 10:34. Loki stamps the value at the end of the period;
+the provider restamps it at the period start, as for CloudWatch. Each returned series is a separate
+alert instance: it is checked against the thresholds on its own and a breaching instance sends its
+own ALARM titled with its labels, for example `Router 5xx (flow=PaymentsConfirm)`. Group only by
+bounded labels, for example `sum by (app, flow) (...)`; every breaching label set sends a message
+every minute, so a high-cardinality label such as `merchant_id` floods the channel (cap it with
+`topk` in the query). Loki returns no series for a minute without matching logs; that counts as one
+unlabelled instance with value 0. Logs that reach Loki after the query run are not counted; raise
+`end_offset_seconds` if the scheduler fires right on the minute. Query failures send RULE ERROR
+exactly as for CloudWatch. For one alert per distinct application error, group by the error itself
+and cap it, for example `topk(30, sum by (extra_error) (count_over_time({app="router"} | json |
+level="ERROR" | extra_error != "" [1m])))`. A label value longer than 60 characters or spanning
+lines stays out of the title and is shown in full under `Labels`.
+
+Rule JSON is unversioned and uses `datasource: "grafana_cloudwatch"` or `"grafana_loki"`. Remove the
+old version, classification, evaluation-period/datapoint/missing-slot fields and global
+`[evaluator.destinations]`. Migrate the previous `[evaluator]` configuration section and
+`OBSERVABILITY__EVALUATOR__` environment variables to `[alert]` and `OBSERVABILITY__ALERT__`; remove
+the redundant `provider`/`datasource` fields from registry values. No legacy configuration aliases
+are provided. The Grafana plugin wire type remains `cloudwatch`. Update the infrastructure CronJob
+URL from `/alerts/cloudwatch/notify` to `/alerts/grafana/cloudwatch/notify` in coordination with
+service rollout; there is no old-route alias. Separate JSONB table consumers need their own storage
+conversion before integration. This evaluator adds no database migration or persisted evaluation
+state.
+
+An external scheduler must call the notify endpoint every minute; the server has no built-in polling
+loop. GET is dry-run only. HTTP 200 does not prove delivery: inspect each rule's status, level,
+delivery result and error fields. A rule returns one entry per alert instance with the same `id` and
+the instance's `labels` (CloudWatch entries carry the metric's dimensions). Rules run concurrently,
+responses retain configured order, and one rule's query or delivery failure does not cancel
+independent rules.
+
+### Rules from the database
+
+`rule_source` picks where the evaluator reads rules from. Exactly one source is used.
+
+- `config` (the default) reads `rules` above. Nothing changes for a deployment that does not set it.
+- `database` reads the `alert_rules` table, managed through the APIs below. `rules` must then be
+  empty, and `grafana` must be configured even before any rule exists; startup fails otherwise.
+
+| Method | Path | |
+|---|---|---|
+| `GET` | `/alerts/rules` | every rule, by id |
+| `POST` | `/alerts/rules` | create; a `400` names the failing field, or says the `id` is already in use |
+| `GET` | `/alerts/rules/{id}` | one rule; `404` if there is none |
+| `PUT` | `/alerts/rules/{id}` | replace; `404` if there is none, and a `400` names the failing field |
+| `DELETE` | `/alerts/rules/{id}` | delete; `404` if there is none. To pause a rule, `PUT` it with `"status": "inactive"` |
+
+`alerts_configuration` takes the evaluator's shape, the same JSON as a config rule's `config`, with
+no versions. It is stored with a `version` on the configuration, on its query and on its
+thresholds, so the stored format can change without changing the API
+(`common_types::alert_rules::stored`):
+
+```http
+POST /alerts/rules
+Authorization: Bearer <JWT>
+Content-Type: application/json
+
+{
+  "id": "rds-writer-cpu",
+  "name": "RDS writer CPU",
+  "status": "active",
+  "alerts_configuration": {
+    "interval_seconds": 60,
+    "query": {
+      "datasource": "grafana_cloudwatch",
+      "region": "us-east-1",
+      "namespace": "AWS/RDS",
+      "metric_name": "CPUUtilization",
+      "dimensions": { "DBClusterIdentifier": "hyperswitchdb-cluster", "Role": "WRITER" },
+      "statistic": "Average",
+      "period": 60,
+      "end_offset_seconds": 180
+    },
+    "thresholds": {
+      "severities": {
+        "critical": {
+          "threshold": 80.0,
+          "comparison_operator": "GreaterThanOrEqualToThreshold",
+          "description": "RDS writer CPU above 80%.",
+          "destination": "infra_oncall"
+        }
+      }
+    }
+  }
+}
+```
+
+A `PUT /alerts/rules/{id}` body is the same without `id`. `dimensions` and `end_offset_seconds` may be left out (`{}` and `180`). `interval_seconds` is any
+whole number of minutes up to a day. Besides its own checks, a rule must name chat destinations and
+a datasource this deployment has configured. The APIs work whatever `rule_source` is, so rules can
+be loaded before switching.
+
+Scheduling applies to database rules only; config rules run on every tick.
+
+- A created, updated or reactivated rule is due on the next tick.
+- `POST /alerts/grafana/cloudwatch/notify` runs the active rules whose `next_run_at` has passed. Each
+  is claimed first: its `next_run_at` moves to the start of the current minute plus
+  `interval_seconds`, only if nobody moved it since it was read, so two replicas or overlapping ticks
+  never run a rule twice. Counting from the start of the minute keeps a one-minute rule on every tick
+  when the scheduler fires a few seconds late.
+- A failed evaluation sends RULE ERROR and waits for the next interval. Missed ticks are not caught
+  up.
+- `GET /alerts/grafana/cloudwatch/evaluate` runs every active rule and moves nothing.
+
+To switch a deployment to the database without an alerting gap: deploy with `rule_source` unset and
+`[router]` configured, load the rules with `POST /alerts/rules` using the JWT of a user whose role
+has `AlertsManage`, then set `OBSERVABILITY__ALERT__RULE_SOURCE=database`, clear
+`OBSERVABILITY__ALERT__RULES` and roll out.
 
 ## Layout
 
 ```
 routes/         authenticated request handlers
-core/           request orchestration, including alert_evaluation/grafana_cloudwatch execution
+core/           request orchestration, including alert_evaluation/grafana_{cloudwatch,loki} execution
 domain_models/  typed configuration conversions and evaluation results
 domain/         existing notifier traits and delivery outcomes
 services/chat/  evaluator notification text assets
@@ -448,7 +577,7 @@ services/chat/  evaluator notification text assets
 
 `domain` holds no HTTP. Metric transport lives in `external_services::metrics_provider`.
 The `MetricsProvider` trait uses provider-specific associated query, request, response and error
-types to build requests, fetch metrics and handle typed responses. CloudWatch query/request/response models and frame parsing
-are colocated
-in `external_services/src/metrics_provider/grafana/cloudwatch.rs`; `grafana.rs` holds the shared
-HTTP transport. The evaluator consumes normalized real metric points, not Grafana wire frames.
+types to build requests, fetch metrics and handle typed responses. CloudWatch and Loki request
+models live in `external_services/src/metrics_provider/grafana/{cloudwatch,loki}.rs`; `grafana.rs`
+holds the shared HTTP transport, response handling and frame parsing. The evaluator consumes
+normalized real metric points, not Grafana wire frames.

@@ -10,6 +10,7 @@
 
 use actix_multipart::form::MultipartFormConfig;
 use actix_web::{web, Scope};
+use common_types::alert_rules::MetricSource;
 
 #[cfg(feature = "v1")]
 use super::monitoring;
@@ -17,13 +18,14 @@ use crate::{
     errors::types::{ApiError, ApiErrorResponse},
     logger,
     routes::{
-        alerts_info, blacklist, dictionary, evaluator, health_check, lifecycle_events, metadata,
-        notify, rule_toggles, thresholds,
+        alert_rules, alerts_info, blacklist, dictionary, evaluator, health_check, lifecycle_events,
+        metadata, notify, rule_toggles, thresholds,
     },
     state::AppState,
 };
 
-/// The service's routes, all of them behind the internal API key.
+/// The service's routes, all of them behind the internal API key except the alert rule routes,
+/// which take a dashboard user's JWT.
 pub struct Alerts;
 
 impl Alerts {
@@ -62,8 +64,29 @@ impl Alerts {
             ))
             .service(
                 web::scope("/grafana/cloudwatch")
-                    .service(web::resource("/notify").route(web::post().to(evaluator::notify)))
-                    .service(web::resource("/evaluate").route(web::get().to(evaluator::evaluate))),
+                    .service(
+                        web::resource("/notify").route(web::post().to(|state, request| {
+                            evaluator::notify(state, request, MetricSource::GrafanaCloudwatch)
+                        })),
+                    )
+                    .service(
+                        web::resource("/evaluate").route(web::get().to(|state, request| {
+                            evaluator::evaluate(state, request, MetricSource::GrafanaCloudwatch)
+                        })),
+                    ),
+            )
+            .service(
+                web::scope("/grafana/loki")
+                    .service(
+                        web::resource("/notify").route(web::post().to(|state, request| {
+                            evaluator::notify(state, request, MetricSource::GrafanaLoki)
+                        })),
+                    )
+                    .service(
+                        web::resource("/evaluate").route(web::get().to(|state, request| {
+                            evaluator::evaluate(state, request, MetricSource::GrafanaLoki)
+                        })),
+                    ),
             )
             .service(
                 web::resource("/blacklist")
@@ -88,6 +111,17 @@ impl Alerts {
             .service(web::resource("/rule_toggles").route(web::get().to(rule_toggles::list)))
             .service(
                 web::resource("/rule_toggles/{rule_id}").route(web::put().to(rule_toggles::set)),
+            )
+            .service(
+                web::resource("/rules")
+                    .route(web::get().to(alert_rules::list))
+                    .route(web::post().to(alert_rules::create)),
+            )
+            .service(
+                web::resource("/rules/{id}")
+                    .route(web::get().to(alert_rules::get))
+                    .route(web::put().to(alert_rules::update))
+                    .route(web::delete().to(alert_rules::delete)),
             )
             .service(
                 web::resource("/thresholds")
