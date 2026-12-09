@@ -428,7 +428,7 @@ fn build_alert_occurrences(
     rule: &RuleDefinition,
     runs: &[RuleRun],
     now: PrimitiveDateTime,
-) -> Vec<AlertOccurrence> {
+) -> Vec<(AlertOccurrence, BTreeMap<String, String>)> {
     runs.iter()
         .filter_map(|run| match run {
             RuleRun::Evaluated {
@@ -436,23 +436,25 @@ fn build_alert_occurrences(
                 labels: _,
                 breach: Some(breach),
                 notification: _,
-            } => Some(AlertOccurrence {
-                id: generate_time_ordered_id("occ"),
-                rule_id: rule.id.clone(),
-                occurrence_data: AlertOccurrenceData::V1(AlertOccurrenceDataV1 {
-                    current: breach.current,
-                    threshold: breach.threshold,
-                    expected: None,
-                    volume: None,
-                    annotations: BTreeMap::from([(
-                        "description".to_owned(),
-                        breach.description.clone(),
-                    )]),
-                }),
-                created_at: now,
-                last_modified_at: now,
-                labels: breach.labels.clone(),
-            }),
+            } => Some((
+                AlertOccurrence {
+                    id: generate_time_ordered_id("occ"),
+                    rule_id: rule.id.clone(),
+                    occurrence_data: AlertOccurrenceData::V1(AlertOccurrenceDataV1 {
+                        current: breach.current,
+                        threshold: breach.threshold,
+                        expected: None,
+                        volume: None,
+                        annotations: BTreeMap::from([(
+                            "description".to_owned(),
+                            breach.description.clone(),
+                        )]),
+                    }),
+                    created_at: now,
+                    last_modified_at: now,
+                },
+                breach.labels.clone(),
+            )),
             _ => None,
         })
         .collect()
@@ -461,10 +463,14 @@ fn build_alert_occurrences(
 async fn record_occurrences(
     state: &AppState,
     rule: &RuleDefinition,
-    occurrences: Vec<AlertOccurrence>,
+    occurrences: Vec<(AlertOccurrence, BTreeMap<String, String>)>,
 ) {
-    for occurrence in occurrences {
-        if let Err(error) = state.store.insert_alert_occurrence(occurrence).await {
+    for (occurrence, labels) in occurrences {
+        if let Err(error) = state
+            .store
+            .insert_alert_occurrence(occurrence, labels)
+            .await
+        {
             logger::error!(tag = "evaluator_record_failed", rule_id = %rule.id, error = ?error, "Failed to record alert occurrence");
         }
     }
